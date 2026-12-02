@@ -1,10 +1,10 @@
 """Tests for @pyptx.device_function.
 
-Covers the three layers of the device-functions plan:
+Covers the feature layer by layer:
 
-- P1: tracing (definition structure, return plumbing, validation)
-- P2 internal calls: intra-module call-site emission inside @kernel modules
-- P3 external use: standalone PTX export + extern "C" header generation
+- tracing: definition structure, return plumbing, validation
+- internal calls: intra-module call-site emission inside @kernel modules
+- external use: standalone PTX export + extern "C" header generation
 
 GPU tests (ptxas assembly, driver-JIT launch) skip automatically when the
 toolchain / device is unavailable.
