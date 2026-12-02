@@ -38,7 +38,26 @@ _GPU_REQUIRED = pytest.mark.skipif(
 )
 
 
+def _device_cc() -> tuple[int, int] | None:
+    """Compute capability of the first CUDA device, or None."""
+    from pyptx._arch import _query_compute_capability
+    return _query_compute_capability()
+
+
+_CC = _device_cc()
+
+# Every kernel in this module targets sm_90a (Hopper): the driver will
+# not JIT arch-specific PTX across families, and an sm_90a cubin fails
+# cuModuleLoadData with CUDA_ERROR_NO_BINARY_FOR_GPU on any other
+# device. Launching them therefore additionally requires a cc-9.0 GPU.
+_SM90A_REQUIRED = pytest.mark.skipif(
+    _CC is None or _CC[0] != 9,
+    reason=f"sm_90a kernels need a Hopper GPU; device cc is {_CC}",
+)
+
+
 @_GPU_REQUIRED
+@_SM90A_REQUIRED
 class TestVectorAddExecution:
     """A real vector_add kernel written entirely in the pyptx DSL,
     dispatched through @jax.jit, producing correct output on the GPU."""
@@ -193,6 +212,7 @@ class TestVectorAddExecution:
 
 
 @_GPU_REQUIRED
+@_SM90A_REQUIRED
 class TestTmaCopyExecution:
     """A full TMA copy kernel written entirely in the pyptx DSL, runs
     end-to-end on H100, and produces bitwise-correct output.
@@ -321,6 +341,7 @@ class TestTmaCopyExecution:
 
 
 @_GPU_REQUIRED
+@_SM90A_REQUIRED
 class TestWgmmaBasic:
     """wgmma.mma_async infrastructure: kernel compiles on driver JIT and
     produces correct output for uniform inputs.
@@ -719,6 +740,7 @@ class TestWgmmaBasic:
 
 
 @_GPU_REQUIRED
+@_SM90A_REQUIRED
 class TestWgmmaCleanAPI:
     """End-to-end test of the production wgmma API — zero magic numbers.
 
@@ -860,6 +882,7 @@ class TestWgmmaCleanAPI:
 
 
 @_GPU_REQUIRED
+@_SM90A_REQUIRED
 class TestWgmmaKLoop:
     """K-loop wgmma GEMM — prove that slicing K across multiple TMA loads
     + multiple wgmma.mma_async calls accumulates correctly.
@@ -1094,6 +1117,7 @@ def _wgmma_m64n8_epilogue(C, acc):
 
 
 @_GPU_REQUIRED
+@_SM90A_REQUIRED
 class TestMultiCtaGemm:
     """Multi-CTA K-loop wgmma GEMM — the full end-to-end demo.
 
@@ -1276,6 +1300,7 @@ def _multi_cta_m64n8_epilogue(C, acc, row_offset, col_offset, N):
 
 
 @_GPU_REQUIRED
+@_SM90A_REQUIRED
 class TestTmaPipeline:
     """End-to-end TMA descriptor synthesis pipeline on a real H100.
 
