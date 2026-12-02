@@ -1,8 +1,12 @@
 # pyptx: `DeviceFunction.specialize(**kw)` — kernel-style template parameters (plan, 2026-12-02)
 
 Status: implemented on `device-functions` (commits `9eb4ea9`, `f673672`,
-`7992dd2`, `e8f4c39`); the toolchain-gated tests in step 3 were verified by
-inspection only — they skip where ptxas/nvcc/GPU are absent.
+`7992dd2`, `e8f4c39`, plus the GPU-expectation fix). Verified on
+transformer-3 (RTX 5090, CUDA 13.5, GCC 16.2.1): full suite 1686 passed /
+1 failed — the sole failure is the pre-existing
+`test_link_with_relocatable_object_input` (`nvcc -dc` host-stub compile
+breaks against GCC 16; predates this work, the `-cubin` path compiles
+fine and `TestLink` runs GPU-less anywhere libnvJitLink exists).
 
 Target: `mathieu-lacage/pyptx`, branch `device-functions`, head `faea463` ("GPU-less linking via
 nvJitLink; friendly missing/duplicate errors"). This delivers the item deferred in

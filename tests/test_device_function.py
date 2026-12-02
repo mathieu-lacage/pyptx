@@ -1311,7 +1311,7 @@ class TestDriverExecution:
             assert v == i + 3, f"lane {i}: {v}"
 
     def test_kernel_calling_two_variants(self):
-        # out[i] = 2*(4*i + 1) + 1 = 8*i + 3: both variants linked and used.
+        # out[i] = (i + 4) + 2 = i + 6: both variants linked and used.
         data = _launch_linked(
             [
                 emit(call_two_variants.module()),
@@ -1323,10 +1323,11 @@ class TestDriverExecution:
         )
         for i in range(256):
             (v,) = struct.unpack_from("<I", data, i * 4)
-            assert v == 8 * i + 3, f"lane {i}: {v}"
+            assert v == i + 6, f"lane {i}: {v}"
 
     def test_d2d_with_specialized_inner(self):
-        # out[i] = 5*i + 3 (the specialized inner adds 5, the outer adds 2).
+        # out[i] = (i + 5) + 2 = i + 7 (the specialized inner adds 5, the
+        # outer adds 2).
         data = _launch_linked(
             [
                 emit(call_spec_outer.module()),
@@ -1338,7 +1339,7 @@ class TestDriverExecution:
         )
         for i in range(256):
             (v,) = struct.unpack_from("<I", data, i * 4)
-            assert v == 5 * i + 3, f"lane {i}: {v}"
+            assert v == i + 7, f"lane {i}: {v}"
 
     @pytest.mark.skipif(_nvcc is None, reason="nvcc not in PATH")
     def test_link_with_cpp_compiled_definition(self, tmp_path):
