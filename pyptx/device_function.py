@@ -57,6 +57,7 @@ from __future__ import annotations
 import functools
 import inspect
 import os
+import re
 from typing import Any, Callable, Iterable
 
 from pyptx._trace import get_ctx, trace_scope
@@ -110,6 +111,34 @@ def _untyped_param_type(dtype: PtxType) -> ScalarType:
             f"a supported parameter width (32/64)"
         )
     return ScalarType.from_ptx(untyped)
+
+
+# PTX identifiers: letters, digits, underscore and dollar; cannot start with
+# a digit. Python function names always match (they cannot contain '$' but
+# that is a superset check), explicit specialize(name=...) values are
+# validated against this.
+_IDENTIFIER_RE = re.compile(r"[A-Za-z_][A-Za-z0-9_$]*\Z")
+
+
+def _mangle_value(v: Any) -> str:
+    """Render one template value as a PTX-identifier-safe token.
+
+    Integers and bools render exactly; anything else is str() with
+    non-identifier characters replaced by '_' (a collision there is a
+    cosmetic problem — pass an explicit ``name=`` to control the symbol).
+    """
+    if isinstance(v, bool):
+        return str(int(v))
+    if isinstance(v, int):
+        return str(v)
+    return re.sub(r"\W", "_", str(v)) or "_"
+
+
+def _mangle_suffix(values: dict[str, Any]) -> str:
+    """Render template values as a symbol-name suffix, e.g. ``SCALE4``."""
+    return "_".join(
+        f"{k}{_mangle_value(v)}" for k, v in sorted(values.items())
+    )
 
 
 class DeviceFunction:
@@ -184,12 +213,24 @@ class DeviceFunction:
         # while the body is traced); they are declared .extern in this
         # function's exported module, never embedded.
         self._extern_refs: list[DeviceFunction] = []
+        # Variant bookkeeping (used by specialize()). The root object of a
+        # specialization chain memoizes every variant, so one body has at
+        # most one DeviceFunction per set of template values — and name
+        # collisions are caught at bind time, not at link time.
+        self._root: DeviceFunction = self
+        self._variants: dict[tuple, DeviceFunction] = {}
         functools.update_wrapper(self, fn)
 
     def __repr__(self) -> str:
         args = ", ".join(a.name for a in self._args)
         ret = self._return_type.name if self._return_type is not None else "void"
-        return f"DeviceFunction({self._name}({args}) -> {ret})"
+        text = f"DeviceFunction({self._name}({args}) -> {ret}"
+        if self._template_values:
+            kv = ", ".join(
+                f"{k}={v!r}" for k, v in sorted(self._template_values.items())
+            )
+            text = f"{text}; {kv}"
+        return f"{text})"
 
     # -- Template parameters -------------------------------------------------
 
@@ -216,6 +257,95 @@ class DeviceFunction:
                 f"first"
             )
         return self._template_values
+
+    def specialize(
+        self,
+        /,
+        *,
+        name: str | None = None,
+        **template: Any,
+    ) -> "DeviceFunction":
+        """Return a variant of this device function with template parameters
+        pinned to concrete values.
+
+        Each variant is a distinct PTX symbol: the default name is the root
+        name suffixed with the sorted template values (``scale_add_SCALE4``);
+        pass ``name=`` to override it. Variants are memoized per root, so
+        repeated binds of the same values return the same object — and
+        therefore the same traced ``.func``. Specializing a specialization
+        merges the values and re-mangles from the root name.
+
+        Template values are trace-time Python values — array counts,
+        immediates, ``if``-elision — never registers. The ``.param`` ABI
+        (``args``/``return_type``) is fixed at decoration and shared by all
+        variants.
+        """
+        unknown = sorted(set(template) - self._template_names)
+        if unknown:
+            raise TypeError(
+                f"pyptx: device function {self._base_name!r} has no template "
+                f"parameter(s) {unknown}; specializable: "
+                f"{sorted(self._template_names) or '(none)'}"
+            )
+        merged = {**self._template_values, **template}
+        if merged == self._template_values and name is None:
+            return self
+
+        # Memo key: hashable values when possible, repr fallback otherwise
+        # (same policy as Kernel._cache_key).
+        key: tuple
+        try:
+            key = tuple(sorted(merged.items()))
+            hash(key)
+        except TypeError:
+            key = tuple((k, repr(v)) for k, v in sorted(merged.items()))
+
+        root = self._root
+        if name is None:
+            suffix = _mangle_suffix(merged)
+            name = f"{self._base_name}_{suffix}" if suffix else self._base_name
+        if not _IDENTIFIER_RE.match(name):
+            raise ValueError(
+                f"pyptx: resolved device-function name {name!r} is not a valid "
+                f"PTX identifier; pass name=... explicitly"
+            )
+        if name == self._base_name and merged != root._template_values:
+            raise ValueError(
+                f"pyptx: device function {self._base_name!r} cannot be "
+                f"specialized under its own symbol name {name!r}; the values "
+                f"{merged!r} would shadow the unspecialized definition"
+            )
+        for variant in root._variants.values():
+            if variant._name == name and variant._template_values != merged:
+                raise ValueError(
+                    f"pyptx: device function {self._base_name!r} already has "
+                    f"a variant named {name!r} with template values "
+                    f"{variant._template_values!r}; pick another name= or "
+                    f"drop the override"
+                )
+
+        existing = root._variants.get(key)
+        if existing is not None:
+            if name is None or name == existing._name:
+                return existing
+            raise ValueError(
+                f"pyptx: device function {self._base_name!r} is already "
+                f"specialized with {merged!r} as {existing._name!r}; reuse "
+                f"that object or choose different template values"
+            )
+
+        variant = DeviceFunction.__new__(DeviceFunction)
+        variant.__dict__.update(self.__dict__)
+        variant._name = name
+        variant._base_name = self._base_name
+        variant._template_values = merged
+        variant._root = root
+        variant._cached = None  # fresh trace slot
+        variant._extern_refs = []  # fresh callee list
+        variant._variants = {}  # unused on clones; memoization lives on root
+        functools.update_wrapper(variant, self._fn)
+        root._variants[key] = variant
+        return variant
 
     # -- Internal calls: call-site emission ---------------------------------
 

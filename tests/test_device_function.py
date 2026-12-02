@@ -632,6 +632,132 @@ class TestValidation:
 
 
 # ---------------------------------------------------------------------------
+# Template parameters: specialize()
+# ---------------------------------------------------------------------------
+
+
+def _make_scale_add():
+    """A fresh scale_add per test: variants are memoized on the object, so
+    name/value binds must not leak between tests."""
+
+    @device_function(args=(u32,), return_type=u32)
+    def scale_add(x, *, SCALE=2):
+        r = reg.scalar(u32)
+        ptx.add(u32, r, x, SCALE)
+        return r
+
+    return scale_add
+
+
+class TestSpecialize:
+    def test_variant_golden(self):
+        fast = _make_scale_add().specialize(SCALE=4)
+        text = fast.ptx(arch="sm_90")
+        assert (
+            ".visible .func (.param .b32 scale_add_SCALE4_retval0) "
+            "scale_add_SCALE4(" in text
+        )
+        # SCALE pinned to 4, folded into the add immediate.
+        assert "add.u32 %r1, %r0, 4;" in text
+
+    def test_base_uses_signature_defaults(self):
+        # The unspecialized base keeps its own symbol and default value.
+        base = _make_scale_add()
+        text = base.ptx(arch="sm_90")
+        assert ".visible .func (.param .b32 scale_add_retval0) scale_add(" in text
+        assert "add.u32 %r1, %r0, 2;" in text
+
+    def test_two_variants_define_distinct_symbols(self):
+        base = _make_scale_add()
+        small = base.specialize(SCALE=2)
+        big = base.specialize(SCALE=8)
+        assert "scale_add_SCALE2(" in small.ptx(arch="sm_90")
+        assert "scale_add_SCALE8(" in big.ptx(arch="sm_90")
+        assert small.ptx(arch="sm_90") != big.ptx(arch="sm_90")
+
+    def test_variants_memoized_per_base(self):
+        base = _make_scale_add()
+        fast = base.specialize(SCALE=4)
+        assert base.specialize(SCALE=4) is fast
+        assert fast.function() is fast.function()
+        # The base's cached node is untouched by variant traces.
+        assert base.function().name == "scale_add"
+        # Rebinding the base's own values returns the base itself.
+        assert base.specialize() is base
+
+    def test_variant_of_variant_merges_and_renames_from_root(self):
+        fast = _make_scale_add().specialize(SCALE=4)
+        faster = fast.specialize(SCALE=8)
+        assert faster._name == "scale_add_SCALE8"
+        assert "add.u32 %r1, %r0, 8;" in faster.ptx(arch="sm_90")
+        # A no-op rebind of a variant returns that variant.
+        assert fast.specialize() is fast
+
+    def test_unknown_template_kwarg_rejected(self):
+        with pytest.raises(TypeError, match="no template parameter.*'N'"):
+            _make_scale_add().specialize(N=8)
+
+    def test_specialize_without_template_params_rejected(self):
+        with pytest.raises(TypeError, match=r"\(none\)"):
+            add_one.specialize(N=8)
+
+    def test_explicit_name(self):
+        fast = _make_scale_add().specialize(SCALE=4, name="fast_path")
+        assert "fast_path(" in fast.ptx(arch="sm_90")
+        assert "unsigned int fast_path(unsigned int x);" in fast.cuda_declaration()
+
+    def test_invalid_name_rejected(self):
+        with pytest.raises(ValueError, match="not a valid PTX identifier"):
+            _make_scale_add().specialize(SCALE=4, name="fast.path")
+
+    def test_explicit_name_shadowing_base_rejected(self):
+        with pytest.raises(ValueError, match="shadow"):
+            _make_scale_add().specialize(SCALE=4, name="scale_add")
+
+    def test_name_collision_with_different_values_rejected(self):
+        base = _make_scale_add()
+        base.specialize(SCALE=4, name="fast_path")
+        with pytest.raises(ValueError, match="already has.*variant"):
+            base.specialize(SCALE=8, name="fast_path")
+
+    def test_same_values_different_name_rejected(self):
+        base = _make_scale_add()
+        base.specialize(SCALE=4, name="fast_path")
+        with pytest.raises(ValueError, match="already specialized"):
+            base.specialize(SCALE=4, name="faster_path")
+
+    def test_repr_shows_pinned_values(self):
+        assert "SCALE=4" in repr(_make_scale_add().specialize(SCALE=4))
+        assert "SCALE" not in repr(_make_scale_add())
+
+    def test_module_roundtrip(self):
+        text = _make_scale_add().specialize(SCALE=4).ptx(arch="sm_90")
+        assert emit(parse(text)) == text
+
+    def test_variant_callseq_uses_mangled_symbol(self):
+        fast = _make_scale_add().specialize(SCALE=4)
+
+        @kernel(
+            raw_params=(("u64.ptr.global.palign1", "out"),),
+            block=(64, 1, 1),
+            arch="sm_90",
+        )
+        def call_variant(out):
+            g = _global_out()
+            tid = reg.from_(ptx.special.tid.x(), u32)
+            y = fast(tid)
+            ptx.inst.st.global_.u32(ptx.addr(g), y)
+            ptx.ret()
+
+        text = emit(call_variant.module())
+        assert "call.uni (retval0), scale_add_SCALE4, (param0);" in text
+        assert (
+            ".extern .func (.param .b32 func_retval0) scale_add_SCALE4" in text
+        )
+        assert ".visible .func" not in text
+
+
+# ---------------------------------------------------------------------------
 # P3 (external use): export
 # ---------------------------------------------------------------------------
 
