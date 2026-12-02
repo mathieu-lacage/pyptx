@@ -99,7 +99,8 @@ declared scalar ``.param`` slots; the body returns the ``Reg`` holding
 the result (or nothing for ``return_type=None``).
 
 Args:
-    args: one scalar PtxType per positional parameter, in order.
+    args: one 32/64-bit scalar PtxType per positional parameter, in
+        order (8/16-bit widths and pred are rejected).
     return_type: scalar PtxType of the return value, or None for void.
     arch: optional default target for external-use export (e.g. "sm_120").
     version: optional PTX ISA version override for external-use export.
@@ -612,7 +613,7 @@ Raises:
 
 - Kind: `attribute`
 
-- Value: `<built-in method cache_info of functools._lru_cache_wrapper object at 0x7f88b77fd430>`
+- Value: `<built-in method cache_info of functools._lru_cache_wrapper object at 0x7f21dae09430>`
 
 Report cache statistics
 
@@ -620,6 +621,6 @@ Report cache statistics
 
 - Kind: `attribute`
 
-- Value: `<built-in method cache_clear of functools._lru_cache_wrapper object at 0x7f88b77fd430>`
+- Value: `<built-in method cache_clear of functools._lru_cache_wrapper object at 0x7f21dae09430>`
 
 Clear the cache and cache statistics

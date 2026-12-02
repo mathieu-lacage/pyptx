@@ -24,7 +24,7 @@ from pyptx.emitter import emit
 from pyptx.ir.nodes import Block, Function, Instruction
 from pyptx.ir.types import LinkingDirective
 from pyptx.parser import parse
-from pyptx.types import PtxType, f32, f64, s64, u32, u64
+from pyptx.types import PtxType, bf16, f16, f32, f64, s16, s64, u32, u64, u8
 
 
 @device_function(args=(u32,), return_type=u32)
@@ -396,6 +396,27 @@ def call_p4_dmul(out):
     ptx.ret()
 
 
+@kernel(
+    raw_params=(("u64.ptr.global.palign1", "out"),),
+    block=(256, 1, 1),
+    arch="sm_90",
+)
+def call_p4_fmul(out):
+    g = _global_out()
+    tid = reg.from_(ptx.special.tid.x(), u32)
+    x = reg.scalar(f32)
+    ptx.inst.cvt.rn.f32.u32(x, tid)
+    two = reg.scalar(f32)
+    ptx.mov(f32, two, 2.0)
+    res = p4_fmul(x, two)
+    off = reg.scalar(u64)
+    ptx.inst.mul.wide.u32(off, tid, 4)
+    addr = reg.scalar(u64)
+    ptx.add(u64, addr, g, off)
+    ptx.inst.st.global_.f32(ptx.addr(addr), res)
+    ptx.ret()
+
+
 class TestBroadTypes:
     def test_wide_scalar_slots(self):
         text = p4_add64.ptx(arch="sm_90")
@@ -438,6 +459,13 @@ class TestBroadTypes:
         fake = type("T", (PtxType,), {})("b128", 128)
         with pytest.raises(TypeError, match="not.*supported parameter width"):
             DeviceFunction(lambda x: None, (fake,), None)
+
+    @pytest.mark.parametrize("t", [u8, s16, f16, bf16], ids=lambda t: t.name)
+    def test_narrow_types_rejected(self, t):
+        # Only 32/64-bit scalar ABIs are verified; 8/16-bit widths are
+        # rejected up front rather than half-supported.
+        with pytest.raises(TypeError, match="not.*supported parameter width"):
+            DeviceFunction(lambda x: None, (t,), None)
 
 
 # ---------------------------------------------------------------------------
@@ -546,9 +574,11 @@ class TestExport:
         assert "unsigned int add_one(unsigned int x);" in header
 
     def test_unsupported_cpp_type(self):
-        from pyptx.types import bf16
+        # Every supported real type has a C++ mapping, so a fake 32-bit
+        # type exercises the error path in cuda_declaration().
+        fake = type("T", (PtxType,), {})("b32", 32)
 
-        @device_function(args=(bf16,), return_type=None)
+        @device_function(args=(fake,), return_type=None)
         def weird(x):
             ptx.ret()
 
@@ -625,7 +655,8 @@ class TestPtxas:
 
     @pytest.mark.parametrize(
         "k",
-        [call_p4_add64, call_p4_neg64, call_p4_dmul, call_add_two_void],
+        [call_p4_add64, call_p4_neg64, call_p4_dmul, call_p4_fmul,
+         call_add_two_void],
         ids=lambda k: k.__name__,
     )
     def test_broad_type_kernel_modules_assemble(self, k, tmp_path):
@@ -793,6 +824,14 @@ class TestBroadTypeExecution:
         )
         for i in range(256):
             (v,) = struct.unpack_from("<d", data, i * 8)
+            assert v == 2.0 * i, f"lane {i}: {v}"
+
+    def test_f32_roundtrip(self):
+        data = _launch_kernel_module(
+            emit(call_p4_fmul.module()), "call_p4_fmul", 256 * 4
+        )
+        for i in range(256):
+            (v,) = struct.unpack_from("<f", data, i * 4)
             assert v == 2.0 * i, f"lane {i}: {v}"
 
     def test_void_call_roundtrip(self):

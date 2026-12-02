@@ -33,8 +33,9 @@ The traced object is used in two ways:
 
 The emitted PTX conventions match what NVCC produces:
 
-- Device-function parameters are declared as untyped ``.param .bN`` slots;
-  the access width in ``ld.param`` / ``st.param`` carries the interpretation.
+- Device-function parameters are declared as untyped ``.param .bN`` slots
+  (32- and 64-bit scalars only); the access width in ``ld.param`` /
+  ``st.param`` carries the interpretation.
 - The return value goes through a leading ``(.param .bN <fn>_retval0)``
   group, written with ``st.param`` before ``ret``; void functions carry no
   return group.
@@ -74,8 +75,10 @@ from pyptx.ir.types import LinkingDirective, ScalarType, StateSpace
 from pyptx.types import PtxType
 
 # Untyped scalar used for .param slot declarations, keyed by bit width.
-# Matches NVCC: a `unsigned int` device-function param is `.param .b32`.
-_PARAM_WIDTH_TO_UNTYPED = {8: ".b8", 16: ".b16", 32: ".b32", 64: ".b64"}
+# Only 32/64-bit widths are supported: their NVCC ABI is verified (an
+# `unsigned int` param is `.param .b32`); 8/16-bit ABIs are not, so those
+# types are rejected at decoration time.
+_PARAM_WIDTH_TO_UNTYPED = {32: ".b32", 64: ".b64"}
 
 # C++ scalar spellings for generated extern "C" declarations.
 _CPP_TYPE_MAP = {
@@ -99,7 +102,7 @@ def _untyped_param_type(dtype: PtxType) -> ScalarType:
     if untyped is None:
         raise TypeError(
             f"pyptx: device-function type {dtype.name} ({dtype.bits}-bit) is not "
-            f"a supported parameter width (8/16/32/64)"
+            f"a supported parameter width (32/64)"
         )
     return ScalarType.from_ptx(untyped)
 
@@ -519,7 +522,8 @@ def device_function(
     the result (or nothing for ``return_type=None``).
 
     Args:
-        args: one scalar PtxType per positional parameter, in order.
+        args: one 32/64-bit scalar PtxType per positional parameter, in
+            order (8/16-bit widths and pred are rejected).
         return_type: scalar PtxType of the return value, or None for void.
         arch: optional default target for external-use export (e.g. "sm_120").
         version: optional PTX ISA version override for external-use export.

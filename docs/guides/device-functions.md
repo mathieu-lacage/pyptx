@@ -32,9 +32,11 @@ becomes the function's return value: pyptx emits the `st.param` + `ret`
 sequence for you. A `return_type=None` function is a void function and
 returns nothing.
 
-Arguments and return types are scalar PTX types (`u32`, `s64`, `f32`,
-`f64`, ...). Device functions are traced exactly once — there are no
-template parameters to specialize on.
+Arguments and return types are 32- or 64-bit scalar PTX types
+(`u32`, `s32`, `u64`, `s64`, `f32`, `f64`). Device functions are traced
+exactly once — there are no template parameters to specialize on.
+Narrower scalars (`u8`, `s16`, `f16`, `bf16`, ...) and `pred` are
+rejected at decoration time.
 
 ## Internal Calls: From a Kernel
 
@@ -251,9 +253,11 @@ Three NVCC behaviors surprise people; none of them affect internal calls.
 
 ## Limitations
 
-The verified ABI covers plain `.bN` scalars of all supported widths.
+The verified ABI covers 32- and 64-bit scalars only.
 Not supported:
 
+- **8/16-bit scalars** (`u8`, `s8`, `u16`, `s16`, `f16`, `bf16`) —
+  rejected at decoration time; their param ABI is unverified.
 - **`pred` parameters or returns; pointer, aggregate, or multiple
   return values; 128-bit scalars.** Each needs its own param-ABI variant
   (predicates cannot cross the `.param` interface directly, pointers need
