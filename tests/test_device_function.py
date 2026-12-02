@@ -582,11 +582,37 @@ class TestValidation:
         with pytest.raises(TypeError, match="pred"):
             DeviceFunction(lambda p: None, (pred,), None)
 
-    def test_keyword_only_params_rejected(self):
-        with pytest.raises(TypeError, match="keyword-only"):
-            @device_function(args=(u32,), return_type=None)
-            def bad(x, *, flag=1):
-                ptx.ret()
+    def test_keyword_only_template_params_accepted(self):
+        # Keyword-only parameters are template parameters (like @kernel):
+        # accepted at decoration and baked into the trace as Python values.
+        # The unspecialized base traces with the signature defaults.
+        @device_function(args=(u32,), return_type=u32)
+        def scale_add(x, *, SCALE=2):
+            r = reg.scalar(u32)
+            ptx.add(u32, r, x, SCALE)
+            return r
+
+        text = scale_add.ptx(arch="sm_90")
+        assert (
+            ".visible .func (.param .b32 scale_add_retval0) scale_add(" in text
+        )
+        assert "add.u32 %r1, %r0, 2;" in text
+
+    def test_unpinned_template_param_rejected(self):
+        # A keyword-only parameter without a default must be specialized
+        # before the body can be traced or a call site emitted — otherwise
+        # the symbol would reference a definition that can never be built.
+        @device_function(args=(u32,), return_type=u32)
+        def scale_add(x, *, SCALE):
+            r = reg.scalar(u32)
+            ptx.add(u32, r, x, SCALE)
+            return r
+
+        with pytest.raises(TypeError, match="SCALE.*not pinned"):
+            scale_add.function()
+        with pytest.raises(TypeError, match="SCALE.*not pinned"):
+            with trace_scope():
+                scale_add(reg.scalar(u32))
 
     def test_device_to_device_call(self):
         @device_function(args=(u32,), return_type=u32)

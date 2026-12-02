@@ -113,7 +113,14 @@ def _untyped_param_type(dtype: PtxType) -> ScalarType:
 
 
 class DeviceFunction:
-    """A traced PTX device function. Create with :func:`device_function`."""
+    """A traced PTX device function. Create with :func:`device_function`.
+
+    Keyword-only parameters in the body's signature are *template
+    parameters*: they are baked into the trace as plain Python values.
+    :meth:`specialize` returns variants with the values pinned, one PTX
+    symbol per variant; the unspecialized base traces with the signature
+    defaults.
+    """
 
     def __init__(
         self,
@@ -125,6 +132,7 @@ class DeviceFunction:
     ) -> None:
         self._fn = fn
         self._name = fn.__name__
+        self._base_name = fn.__name__
         self._args = tuple(args)
         self._return_type = return_type
         self._arch = arch
@@ -160,15 +168,16 @@ class DeviceFunction:
                     f"scalar type or None, got {return_type!r}"
                 )
             _untyped_param_type(return_type)
-        # Device functions are traced exactly once, so keyword-only "template"
-        # parameters make no sense here (unlike @kernel).
-        for p in self._signature.parameters.values():
-            if p.kind is inspect.Parameter.KEYWORD_ONLY:
-                raise TypeError(
-                    f"pyptx: device function {self._name!r} must not have "
-                    f"keyword-only parameters; device functions are traced "
-                    f"once and do not specialize"
-                )
+        # Keyword-only parameters are template parameters (like @kernel):
+        # baked into the trace as plain Python values, never registers. The
+        # unspecialized base traces with the signature defaults;
+        # specialize(**kw) returns variants with the values pinned.
+        self._template_values: dict[str, Any] = {}
+        self._template_names: frozenset[str] = frozenset(
+            p.name
+            for p in self._signature.parameters.values()
+            if p.kind is inspect.Parameter.KEYWORD_ONLY
+        )
 
         self._cached: Function | None = None
         # Device functions referenced by this one (populated by __call__
@@ -181,6 +190,32 @@ class DeviceFunction:
         args = ", ".join(a.name for a in self._args)
         ret = self._return_type.name if self._return_type is not None else "void"
         return f"DeviceFunction({self._name}({args}) -> {ret})"
+
+    # -- Template parameters -------------------------------------------------
+
+    def _resolve_template(self) -> dict[str, Any]:
+        """Return this variant's pinned template values, validating they are
+        complete.
+
+        A keyword-only parameter with no signature default must be pinned by
+        :meth:`specialize` before the body can be traced or a call site
+        emitted — otherwise the symbol would reference a definition that can
+        never be built.
+        """
+        missing = sorted(
+            name
+            for name in self._template_names
+            if name not in self._template_values
+            and self._signature.parameters[name].default is inspect.Parameter.empty
+        )
+        if missing:
+            raise TypeError(
+                f"pyptx: device function {self._base_name!r} template "
+                f"parameter(s) {missing} have no default and are not pinned; "
+                f"call .specialize({', '.join(f'{n}=...' for n in missing)}) "
+                f"first"
+            )
+        return self._template_values
 
     # -- Internal calls: call-site emission ---------------------------------
 
@@ -205,6 +240,7 @@ class DeviceFunction:
                 f"pyptx: device function {self._name!r} takes {len(self._args)} "
                 f"argument(s), got {len(args)}"
             )
+        self._resolve_template()
 
         # Record the reference so the enclosing module can emit an
         # ``.extern .func`` declaration: kernels collect into
@@ -332,7 +368,7 @@ class DeviceFunction:
                 ))
                 bound.append(r)
 
-            result = self._fn(*bound)
+            result = self._fn(*bound, **self._resolve_template())
 
             return_params: tuple[Param, ...] | None = None
             if self._return_type is not None:
@@ -574,6 +610,9 @@ def device_function(
         return_type: scalar PtxType of the return value, or None for void.
         arch: optional default target for external-use export (e.g. "sm_120").
         version: optional PTX ISA version override for external-use export.
+
+    Keyword-only parameters in the decorated function's signature are
+    template parameters, pinned with :meth:`DeviceFunction.specialize`.
 
     Example:
 
