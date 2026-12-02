@@ -23,7 +23,7 @@ JAX and PyTorch references.
     (`call.uni` in the same module, driver-JIT'd, no toolchain) or
     from CUDA C++ (PTX export + `extern "C"` header + NVCC device
     linking). Runs anywhere — prints both PTX forms and writes a
-    ready-to-build Mode A directory.
+    ready-to-build external-call directory.
 
     `~70 lines · both integration modes · no GPU required`
 

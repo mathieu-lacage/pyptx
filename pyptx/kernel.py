@@ -752,7 +752,7 @@ class Kernel:
                     directives=tuple(func_directives),
                 )
 
-                # Device functions called during this trace (Mode B): their
+                # Device functions called during this trace (internal calls): their
                 # .func definitions get appended to the module so the kernel
                 # and everything it calls ship in a single .ptx.
                 device_functions = tuple(dict.fromkeys(

@@ -3,8 +3,8 @@
 Covers the three layers of the device-functions plan:
 
 - P1: tracing (definition structure, return plumbing, validation)
-- P2 Mode B: intra-module call-site emission inside @kernel modules
-- P3 Mode A: standalone PTX export + extern "C" header generation
+- P2 internal calls: intra-module call-site emission inside @kernel modules
+- P3 external use: standalone PTX export + extern "C" header generation
 
 GPU tests (ptxas assembly, driver-JIT launch) skip automatically when the
 toolchain / device is unavailable.
@@ -103,7 +103,7 @@ class TestDefinition:
 
 
 # ---------------------------------------------------------------------------
-# P2 (Mode B): call-site emission in kernel modules
+# P2 (internal calls): call-site emission in kernel modules
 # ---------------------------------------------------------------------------
 
 
@@ -264,7 +264,7 @@ class TestValidation:
 
 
 # ---------------------------------------------------------------------------
-# P3 (Mode A): export
+# P3 (external use): export
 # ---------------------------------------------------------------------------
 
 
@@ -350,7 +350,7 @@ def _gpu_available() -> bool:
 
 @pytest.mark.skipif(not _gpu_available(), reason="no CUDA device visible")
 class TestDriverExecution:
-    """Mode B end-to-end: JIT the kernel module and launch it on the GPU.
+    """Internal-call end-to-end: JIT the kernel module and launch it on the GPU.
 
     Uses only the CUDA driver API via ctypes — the same path pyptx's runtime
     uses (cuModuleLoadData), without jax/cuda-python dependencies.

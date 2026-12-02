@@ -5,11 +5,11 @@
 Extend `pyptx` so that Python can define reusable GPU device functions using an
 explicit PTX DSL, and so that those functions can be called from two places:
 
-- **Mode B (primary, first):** from other pyptx `@kernel` kernels, via an
+- **Internal (primary, first):** called from other pyptx `@kernel` kernels, via an
   intra-module PTX `call` in the same `.ptx` module. Requires **no external
   toolchain** — everything runs through pyptx's existing driver-JIT runtime
   path (cuda-python / `cuModuleLoadData`).
-- **Mode A (fast-follow):** from ordinary CUDA C++ (`.cu`) kernels, via PTX
+- **External (fast-follow):** called from ordinary CUDA C++ (`.cu`) kernels, via PTX
   export + `extern "C"` header generation + NVCC separate compilation and
   device linking.
 
@@ -30,7 +30,7 @@ The original plan ordered CUDA C++ interop (A) first because the ABI was
 deemed the highest risk. The ABI experiments have now been run and passed
 (§3), which changes the cost picture:
 
-| | Mode B: intra-module calls | Mode A: nvcc device-link interop |
+| | Internal: intra-module calls | External: nvcc device-link interop |
 |---|---|---|
 | Caller writes | pyptx `@kernel` | CUDA C++ (`.cu`) |
 | Toolchain needed | **none** (existing driver-JIT runtime) | full nvcc + version-matched runtime |
@@ -38,9 +38,9 @@ deemed the highest risk. The ABI experiments have now been run and passed
 | Fits pyptx's JAX/PyTorch audience | directly | requires leaving Python |
 | Proven | ✅ RTX 5090, driver-API only | ✅ RTX 5090, full nvcc chain |
 
-Mode B is *strictly less machinery* than A: the `call.uni` call-site is the
+The internal path is *strictly less machinery* than the external one: the `call.uni` call-site is the
 only new emitter piece, the runtime path already JITs PTX modules today, and
-there is no ABI module, header generator, or build integration. Mode A remains
+there is no ABI module, header generator, or build integration. The external path remains
 the destination for "call it from my existing CUDA C++" and is now de-risked,
 but it is the heavier integration. The decorator and return plumbing
 (§7–§8) are shared and land first either way.
@@ -62,7 +62,7 @@ ir.nodes.Function        (is_entry=False, return_params, linking)
           |
     +-----+----------------------+
     |                            |
-    v (Mode B)                   v (Mode A)
+    v (internal)                 v (external)
 appended into the kernel's    standalone PTX module export
 Module (same .ptx)            + extern "C" .cuh header
     |                            |
@@ -75,10 +75,10 @@ kernel calls .func via
 call.uni inside one module
 ```
 
-- In **Mode B** the device function is *not* launched and *not* exported; it is
+- Internally, the device function is *not* launched and *not* exported; it is
   a `Function` node appended to the same `ir.Module` as the calling kernel.
   The kernel's `.ptx()` output simply contains both.
-- In **Mode A** the device function is exported as a standalone PTX artifact
+- Externally, the device function is exported as a standalone PTX artifact
   plus a matching C++ declaration; the `.cu` translation unit owns the kernel.
 
 ---
@@ -143,7 +143,7 @@ Verified facts:
    unreferenced `extern "C" __device__` function does not survive to PTX.
 2. NVVM **inlines same-TU `extern "C"` calls even with `-rdc=true`**. A real
    ABI call only survives when caller and callee are in *different*
-   translation units. Mode A tests and docs must use a declaration-only
+   translation units. External-use tests and docs must use a declaration-only
    caller.
 3. `nvcc --device-c generated.ptx -o generated.o` works: nvcc accepts `.ptx`
    input and produces a relocatable device object via ptxas.
@@ -164,10 +164,10 @@ Verified facts:
 | Declaration-only `caller.cu` → `-dc` RDC object | ✅ |
 | Device-link + host-link → run on GPU | ✅ PASS, 256/256 lanes |
 | SASS of linked app | ✅ real `CALL.ABS.NOINC` into `add_one` |
-| Mode B: single module (`.entry` + `.func` + `call.uni`), driver-API only (ctypes, no nvcc) | ✅ PASS, 256/256 lanes |
+| Internal: single module (`.entry` + `.func` + `call.uni`), driver-API only (ctypes, no nvcc) | ✅ PASS, 256/256 lanes |
 
 Artifacts: `/tmp/p0abi/` on the GPU server (`add_one.ptx`, `caller.cu`,
-`combined.ptx`, `reference3.ptx`, `caller_only.ptx`, `run_mode_b.py`);
+`combined.ptx`, `reference3.ptx`, `caller_only.ptx`, `run_internal.py`);
 local copies in `/tmp/opencode/p0abi/`. These should be promoted into
 `tests/` as GPU-gated regression fixtures (§13).
 
@@ -179,16 +179,16 @@ local copies in `/tmp/opencode/p0abi/`. These should be promoted into
 
 - A Python `@device_function` decorator with typed parameters and return type.
 - Reuse of pyptx's existing explicit PTX instruction DSL and trace machinery.
-- **Mode B:** intra-module call emission (`call.uni` + callseq block) and
+- **Internal:** intra-module call emission (`call.uni` + callseq block) and
   automatic inclusion of called device functions in the kernel's `Module`.
 - End-to-end GPU execution of kernels calling device functions through the
   existing driver-JIT runtime.
-- **Mode A:** PTX export of a standalone module, `extern "C"` header
+- **External:** PTX export of a standalone module, `extern "C"` header
   generation, NVCC build helper, device-linking tests.
 
 ### Explicitly excluded from the initial scope
 
-- Device functions calling other device functions (falls out of the Mode B
+- Device functions calling other device functions (falls out of the internal-call
   call-site machinery naturally; deferred to keep the first iteration free of
   call-graph concerns).
 - Automatic or explicit inlining, cross-function optimization, inter-function
@@ -227,7 +227,7 @@ Semantics of the decorator:
    decorator emits the return sequence *after* the body returns a `Reg`.
 3. Build an `ir.nodes.Function(is_entry=False, ...)` and cache it.
 
-Usage in **Mode B** — call from a pyptx kernel:
+Usage, internal — call from a pyptx kernel:
 
 ```python
 @kernel(in_specs=..., out_specs=..., arch="sm_120")
@@ -237,7 +237,7 @@ def my_kernel(A, B, C):
     ...
 ```
 
-Usage in **Mode A** — export for CUDA C++:
+Usage, external — export for CUDA C++:
 
 ```python
 add_one.ptx()       # standalone PTX module containing the .func
@@ -278,7 +278,7 @@ Do **not** introduce a `DeviceFunction` dataclass. `ir.nodes.Function`
 
 What is genuinely new is a thin builder (roughly
 `pyptx/device_function.py`) that owns: the trace scope, scalar parameter
-binding, the post-body return sequence, caching, and (for Mode A) module
+binding, the post-body return sequence, caching, and (for external use) module
 wrapping with `Version`/`Target`/`AddressSize` headers.
 
 Register allocation stays explicit, consistent with pyptx's model.
@@ -297,7 +297,7 @@ Register allocation stays explicit, consistent with pyptx's model.
   `module_directives` lists.
 - `.func` parsing — `pyptx/parser/parser.py:398` parses `.entry` vs `.func`.
 
-**New for Mode B:**
+**New for internal calls:**
 
 - A call-site emitter (new `ptx.call(...)` helper or `DeviceFunction.__call__`
   during traces): emit the `{ // callseq }` scope, local `.param` decls,
@@ -308,7 +308,7 @@ Register allocation stays explicit, consistent with pyptx's model.
   record it on the `TraceContext`; `Kernel._trace` appends the (deduplicated)
   `Function` nodes to the module before the entry.
 
-**New for Mode A:**
+**New for external use:**
 
 - Standalone module export: wrap the `Function` in a `Module` with
   `Version`/`Target`/`AddressSize` and emit.
@@ -342,7 +342,7 @@ Design notes:
 
 ---
 
-## 9. Mode B: intra-module call workflow
+## 9. Internal calls: intra-module call workflow
 
 No external toolchain. Everything below uses pyptx's existing runtime.
 
@@ -370,7 +370,7 @@ results on a real GPU.
 
 ---
 
-## 10. Mode A: CUDA C++ interop workflow
+## 10. External calls: CUDA C++ interop workflow
 
 Verified command sequence (CUDA 13.3, sm_120):
 
@@ -410,7 +410,7 @@ The repository is flat at top level; there is no `dsl/`, `compiler/`, or
 ```text
 pyptx/
 ├── device_function.py     # NEW: decorator, trace scope, return plumbing,
-│                          #   call-site emission, Mode A export
+│                          #   call-site emission, external-use export
 ├── kernel.py              # Existing: append referenced device functions
 │                          #   to module_directives (small change in _trace)
 ├── ptx.py                 # Existing: add call/callseq helper (or keep the
@@ -419,7 +419,7 @@ pyptx/
 ├── emitter/emitter.py     # Existing: .func emission already sufficient
 ├── parser/parser.py       # Existing: .func parsing already sufficient
 └── nvcc_support.py        # NEW: nvcc discovery, build helper, header gen
-                            #   (Mode A only)
+                            #   (external use only)
 ```
 
 `tests/` additions: `test_device_function.py` (CPU: trace/emit golden tests),
@@ -446,10 +446,10 @@ via device linking, and from a driver-API-loaded single module.
 2. Implement return plumbing (`st.param` + `ret` emission).
 3. Build the `ir.nodes.Function` from the trace.
 
-**Acceptance criterion:** `add_one.ptx()` (Mode A form) emits PTX matching the
+**Acceptance criterion:** `add_one.ptx()` (external-use form) emits PTX matching the
 §3.1 conventions; golden round-trip via the existing parser.
 
-### P2 — Mode B: intra-module calls end-to-end
+### P2 — Internal calls end-to-end
 
 1. Implement call-site emission (`callseq` block + `call.uni`).
 2. Auto-append called device functions to the kernel's `Module`.
@@ -458,7 +458,7 @@ via device linking, and from a driver-API-loaded single module.
 **Acceptance criterion:** a `@kernel` calling `add_one` on a real GPU returns
 correct results; PTX inspection shows the `call.uni`.
 
-### P3 — Mode A: export and CUDA integration
+### P3 — External: export and CUDA integration
 
 1. Standalone PTX export; `extern "C"` header generation.
 2. `nvcc_support.py` build helper with the §10 checks.
@@ -475,7 +475,7 @@ kernel and returns the correct result on a GPU; SASS shows `CALL.ABS.NOINC`.
 - Multi-parameter calls and multiple device functions per kernel.
 
 **Acceptance criterion:** each newly supported type has compile-time,
-link-time (Mode A), and runtime tests on GPU.
+link-time (external), and runtime tests on GPU.
 
 ---
 
@@ -489,13 +489,13 @@ Correctness tests precede performance tests.
 | Parser round-trip | Parse emitted `.func` → re-emit → byte-identical |
 | Multiple parameters | Correct `.param` order and marshalling |
 | Integer / float returns | Correct return convention per §3.1 |
-| Mode B kernel call | `call.uni` present; correct GPU result via driver JIT |
-| Mode A device link | Symbol resolves; `CALL.ABS.NOINC` in SASS |
-| Mode A runtime | Correct GPU result from `.cu` caller |
+| Internal kernel call | `call.uni` present; correct GPU result via driver JIT |
+| External device link | Symbol resolves; `CALL.ABS.NOINC` in SASS |
+| External runtime | Correct GPU result from `.cu` caller |
 | Same-TU caller (negative) | Documented NVVM inlining (§3.3.2) — not a failure |
 | Unsupported ABI type | Clear diagnostic from decorator/export |
 | Arch mismatch | Clear diagnostic from `nvcc_support` |
-| Runtime/toolkit mismatch (Mode A) | Clear diagnostic with the §3.3.5 fix |
+| Runtime/toolkit mismatch (external) | Clear diagnostic with the §3.3.5 fix |
 
 Use: `ptxas` for PTX validation, `cuobjdump --dump-sass` for the call-site
 assertion (note: the GPU server's partial toolkit lacks `nvdisasm`; use the
@@ -514,8 +514,8 @@ Preserve pyptx's explicit PTX programming philosophy:
 - Generated PTX must remain inspectable — in both modes the device function
   is plain `.visible .func` text.
 
-In Mode B, pyptx owns the whole module (calls included) and the driver JITs
-it. In Mode A, pyptx authors and exports the function while CUDA/NVCC handles
+For internal calls, pyptx owns the whole module (calls included) and the driver JITs
+it. For external calls, pyptx authors and exports the function while CUDA/NVCC handles
 kernel orchestration, device compilation, linking, and the host executable.
 pyptx does not become a CUDA runtime or kernel-launch framework in either.
 

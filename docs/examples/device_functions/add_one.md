@@ -11,11 +11,12 @@ Run ``python examples/device_functions/add_one.py`` — no GPU and no CUDA
 toolchain required. The example:
 
 1. traces a ``@device_function`` and a ``@kernel`` that calls it, then
-   prints the single-module PTX (Mode B: the ``call.uni`` call site and the
-   ``.func`` ship in one module, driver-JIT'd at launch with no toolchain);
+   prints the single-module PTX (internal: the ``call.uni`` call site and
+   the ``.func`` ship in one module, driver-JIT'd at launch with no
+   toolchain);
 2. exports the device function as ``add_one.ptx`` + ``add_one.cuh`` and
    writes a matching ``caller.cu`` plus the exact NVCC commands
-   (Mode A: separate compilation + device linking).
+   (external: separate compilation + device linking).
 
 The exported artifacts land in ``examples/device_functions/build/`` and are
 ready to build and run on any machine with an NVCC and a GPU:
@@ -37,11 +38,12 @@ ready to build and run on any machine with an NVCC and a GPU:
     toolchain required. The example:
 
     1. traces a ``@device_function`` and a ``@kernel`` that calls it, then
-       prints the single-module PTX (Mode B: the ``call.uni`` call site and the
-       ``.func`` ship in one module, driver-JIT'd at launch with no toolchain);
+       prints the single-module PTX (internal: the ``call.uni`` call site and
+       the ``.func`` ship in one module, driver-JIT'd at launch with no
+       toolchain);
     2. exports the device function as ``add_one.ptx`` + ``add_one.cuh`` and
        writes a matching ``caller.cu`` plus the exact NVCC commands
-       (Mode A: separate compilation + device linking).
+       (external: separate compilation + device linking).
 
     The exported artifacts land in ``examples/device_functions/build/`` and are
     ready to build and run on any machine with an NVCC and a GPU:
@@ -72,7 +74,7 @@ ready to build and run on any machine with an NVCC and a GPU:
 
     @kernel(raw_params=(("u64.ptr.global.palign1", "out"),), block=(256, 1, 1), arch="sm_90")
     def call_add_one(out):
-        """out[tid] = add_one(tid) — Mode B: call the device function in-module."""
+        """out[tid] = add_one(tid) — internal call: the device function ships in-module."""
         rd = reg.scalar(u64)
         ptx.inst.ld.param.u64(rd, ptx.addr("out"))
         g = reg.scalar(u64)
@@ -124,12 +126,12 @@ ready to build and run on any machine with an NVCC and a GPU:
 
 
     def main() -> None:
-        # -- Mode B: one module, kernel + device function -----------------------
-        print("=== Mode B: kernel module (call.uni + .func in one .ptx) ===")
+        # -- Internal: one module, kernel + device function ---------------------
+        print("=== Internal: kernel module (call.uni + .func in one .ptx) ===")
         print(call_add_one.ptx())
 
-        # -- Mode A: export PTX + extern "C" header + a ready-to-build caller ---
-        print("=== Mode A: export for NVCC device linking ===")
+        # -- External: export PTX + extern "C" header + a ready-to-build caller --
+        print("=== External: export for NVCC device linking ===")
         BUILD_DIR.mkdir(parents=True, exist_ok=True)
         add_one.export(
             path=str(BUILD_DIR / "add_one.ptx"),

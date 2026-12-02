@@ -3,11 +3,12 @@
 A `@device_function` is a reusable PTX function you define once in Python
 and call from two places:
 
-- **from other pyptx kernels** — the call is a `call.uni` inside the same
-  `.ptx` module. No toolchain required: the driver JITs the module exactly
-  like a plain kernel. This is the primary path.
-- **from CUDA C++** — export the function as a PTX module plus an
-  `extern "C"` declaration header, and device-link it with NVCC.
+- **from other pyptx kernels** — an *internal* call: the `call.uni` lives
+  in the same `.ptx` module. No toolchain required: the driver JITs the
+  module exactly like a plain kernel. This is the primary path.
+- **from CUDA C++** — an *external* call: export the function as a PTX
+  module plus an `extern "C"` declaration header, and device-link it with
+  NVCC.
 
 A device function is not a kernel. It never launches; it is *called*.
 
@@ -35,7 +36,7 @@ Arguments and return types are scalar PTX types (`u32`, `s64`, `f32`,
 `f64`, ...). Device functions are traced exactly once — there are no
 template parameters to specialize on.
 
-## Mode B: Call It From a Kernel
+## Internal Calls: From a Kernel
 
 Calling a device function inside a `@kernel` body emits an ABI-conformant
 PTX call and ships the function definition in the same module:
@@ -114,7 +115,7 @@ What to notice:
   through the existing driver-JIT path (`cuModuleLoadData`) — no NVCC, no
   extra build steps, no host code changes.
 
-## Mode A: Call It From CUDA C++
+## External Calls: From CUDA C++
 
 Export the function as a standalone PTX module plus a matching C++
 declaration:
@@ -208,9 +209,9 @@ The generated PTX matches what NVCC itself emits (verified against CUDA
 You rarely need to think about these — they are listed because generated
 PTX is meant to be read.
 
-## Toolchain Notes (Mode A)
+## Toolchain Notes (External Calls)
 
-Three NVCC behaviors surprise people; none of them affect Mode B.
+Three NVCC behaviors surprise people; none of them affect internal calls.
 
 - **Unreferenced functions are stripped.** `nvcc -ptx` on a `.cu` file drops
   a device function that no kernel in that file calls, unless you compile

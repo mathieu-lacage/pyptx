@@ -4,14 +4,14 @@ A :func:`device_function`-decorated Python function is traced once into an
 ``ir.nodes.Function`` with ``is_entry=False`` — a ``.visible .func`` in PTX.
 The returned object can be used in two ways:
 
-- **Mode B — intra-module calls (no external toolchain).** Call the object
+- **Internal — called from pyptx kernels.** Call the object
   inside a ``@kernel`` body. The call emits an ABI-conformant PTX call site
   (``call.uni`` inside a callseq block) and the device function's definition
   is appended to the kernel's module, so a single ``.ptx`` contains the
-  ``.entry`` and every ``.func`` it calls. The existing driver-JIT runtime
-  path (``cuModuleLoadData``) works unchanged.
+  ``.entry`` and every ``.func`` it calls. No toolchain is required: the
+  existing driver-JIT runtime path (``cuModuleLoadData``) works unchanged.
 
-- **Mode A — CUDA C++ interop (nvcc device linking).** Export the function
+- **External — called from CUDA C++.** Export the function
   as a standalone PTX module plus an ``extern "C"`` declaration header, then
   compile with ``nvcc --device-c`` and device-link with the caller's
   ``.cu`` translation unit.
@@ -168,7 +168,7 @@ class DeviceFunction:
         ret = self._return_type.name if self._return_type is not None else "void"
         return f"DeviceFunction({self._name}({args}) -> {ret})"
 
-    # -- Mode B: call-site emission ----------------------------------------
+    # -- Internal calls: call-site emission ---------------------------------
 
     def __call__(self, *args: Any) -> Reg | None:
         """Call this device function inside a ``@kernel`` trace.
@@ -342,7 +342,7 @@ class DeviceFunction:
         )
         return self._cached
 
-    # -- Mode A: export ------------------------------------------------------
+    # -- External use: export ------------------------------------------------
 
     def module(
         self,
@@ -459,8 +459,8 @@ def device_function(
     Args:
         args: one scalar PtxType per positional parameter, in order.
         return_type: scalar PtxType of the return value, or None for void.
-        arch: optional default target for Mode A export (e.g. "sm_120").
-        version: optional PTX ISA version override for Mode A export.
+        arch: optional default target for external-use export (e.g. "sm_120").
+        version: optional PTX ISA version override for external-use export.
 
     Example:
 

@@ -101,8 +101,8 @@ the result (or nothing for ``return_type=None``).
 Args:
     args: one scalar PtxType per positional parameter, in order.
     return_type: scalar PtxType of the return value, or None for void.
-    arch: optional default target for Mode A export (e.g. "sm_120").
-    version: optional PTX ISA version override for Mode A export.
+    arch: optional default target for external-use export (e.g. "sm_120").
+    version: optional PTX ISA version override for external-use export.
 
 Example:
 
@@ -608,7 +608,7 @@ Raises:
 
 - Kind: `attribute`
 
-- Value: `<built-in method cache_info of functools._lru_cache_wrapper object at 0x7faab4b0d380>`
+- Value: `<built-in method cache_info of functools._lru_cache_wrapper object at 0x7f7192d494e0>`
 
 Report cache statistics
 
@@ -616,6 +616,6 @@ Report cache statistics
 
 - Kind: `attribute`
 
-- Value: `<built-in method cache_clear of functools._lru_cache_wrapper object at 0x7faab4b0d380>`
+- Value: `<built-in method cache_clear of functools._lru_cache_wrapper object at 0x7f7192d494e0>`
 
 Clear the cache and cache statistics
