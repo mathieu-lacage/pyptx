@@ -88,19 +88,28 @@ Can be used with or without arguments:
 - Kind: `function`
 
 ```python
-device_function(args: 'tuple[PtxType, ...]', return_type: 'PtxType | None' = None, *, arch: 'str | None' = None, version: 'tuple[int, int] | None' = None) -> 'Callable[[Callable], DeviceFunction]'
+device_function(args: 'tuple[PtxType | Ptr | Struct, ...]', return_type: 'PtxType | Ptr | Struct | tuple | None' = None, *, arch: 'str | None' = None, version: 'tuple[int, int] | None' = None) -> 'Callable[[Callable], DeviceFunction]'
 ```
 
 Decorate a Python function as a reusable PTX device function.
 
 The body is written with the same explicit PTX DSL as kernels
-(``ptx.*``, ``reg.*``). Parameters bind to registers loaded from the
-declared scalar ``.param`` slots; the body returns the ``Reg`` holding
-the result (or nothing for ``return_type=None``).
+(``ptx.*``, ``reg.*``). Parameter binding follows the declared type:
+
+- scalars bind to a single register,
+- ``pred`` binds to a predicate register,
+- ``Ptr(T)`` binds to a ``.u64`` register (generic address),
+- ``Struct`` binds to a tuple of registers, one per field.
+
+The body returns a matching shape: a ``Reg``, or a tuple of ``Reg``
+for structs. ``return_type`` may also be a plain tuple of types, which
+becomes an anonymous struct (multiple return values).
 
 Args:
-    args: one scalar PtxType per positional parameter, in order.
-    return_type: scalar PtxType of the return value, or None for void.
+    args: one signature type per positional parameter, in order —
+        scalars, ``Ptr``, or ``Struct``.
+    return_type: scalar type, ``Ptr``, ``Struct``, tuple of types
+        (multi-value return), or None for void.
     arch: optional default target for external-use export (e.g. "sm_120").
     version: optional PTX ISA version override for external-use export.
 
@@ -119,7 +128,7 @@ Example:
 - Kind: `class`
 
 ```python
-class DeviceFunction(fn: 'Callable', args: 'tuple[PtxType, ...]', return_type: 'PtxType | None', arch: 'str | None' = None, version: 'tuple[int, int] | None' = None) -> 'None'
+class DeviceFunction(fn: 'Callable', args: 'tuple[PtxType | Ptr | Struct, ...]', return_type: 'PtxType | Ptr | Struct | tuple | None', arch: 'str | None' = None, version: 'tuple[int, int] | None' = None) -> 'None'
 ```
 
 A traced PTX device function. Create with :func:`device_function`.
@@ -134,6 +143,12 @@ Trace (once) and return the ``ir.nodes.Function``.
 
 The node has ``is_entry=False`` and external (``.visible``) linkage.
 The frozen result is cached and safe to share across modules.
+
+Parameter binding follows the declared type: scalars and pointers
+bind to a single register, ``pred`` to a predicate register, and
+structs to a tuple of registers (one per field, in field order).
+The body must return a matching shape — a single ``Reg`` or a
+tuple of ``Reg``.
 
 #### `module(*, arch: 'str | None' = None, version: 'tuple[int, int] | None' = None) -> 'Module'`
 
@@ -160,6 +175,10 @@ Generate the ``extern "C" __device__`` declaration for this function.
 The declaration binds to the *unmangled* symbol (verified: NVCC keeps
 ``extern "C" __device__`` functions unmangled in SASS while kernels
 are C++-mangled), so it must stay ``extern "C"``.
+
+``Ptr`` parameters map to C++ pointers, ``Struct`` parameters to a
+matching struct definition (emitted above the declaration), and a
+tuple ``return_type`` to an anonymous ``struct <fn>_ret``.
 
 #### `export(*, path: 'str | None' = None, header: 'str | None' = None, arch: 'str | None' = None, version: 'tuple[int, int] | None' = None) -> 'None'`
 
@@ -612,7 +631,7 @@ Raises:
 
 - Kind: `attribute`
 
-- Value: `<built-in method cache_info of functools._lru_cache_wrapper object at 0x7f901a3e1590>`
+- Value: `<built-in method cache_info of functools._lru_cache_wrapper object at 0x7ff7b281fab0>`
 
 Report cache statistics
 
@@ -620,6 +639,6 @@ Report cache statistics
 
 - Kind: `attribute`
 
-- Value: `<built-in method cache_clear of functools._lru_cache_wrapper object at 0x7f901a3e1590>`
+- Value: `<built-in method cache_clear of functools._lru_cache_wrapper object at 0x7ff7b281fab0>`
 
 Clear the cache and cache statistics

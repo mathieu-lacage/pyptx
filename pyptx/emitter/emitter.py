@@ -171,9 +171,10 @@ def _emit_param(p: Param) -> str:
 
     parts.append(p.type.ptx)
 
-    if p.ptr_state_space is not None:
+    if p.ptr_state_space is not None or p.ptr_alignment is not None:
         parts.append(".ptr")
-        parts.append(p.ptr_state_space.ptx)
+        if p.ptr_state_space is not None:
+            parts.append(p.ptr_state_space.ptx)
         if p.ptr_alignment is not None:
             parts.append(f".align {p.ptr_alignment}")
 

@@ -483,10 +483,15 @@ class _Parser:
         if self._peek_kind() == TokenKind.DIRECTIVE and self._peek().text == ".ptr":
             self._advance()
             self._skip_newlines_and_comments()
-            # State space
-            ss_tok = self._expect(TokenKind.DIRECTIVE)
-            ptr_state_space = StateSpace.from_ptx(ss_tok.text)
-            self._skip_newlines_and_comments()
+            # Optional state space: NVCC emits '.ptr .align 1' for generic
+            # pointers (no space qualifier).
+            if (
+                self._peek_kind() == TokenKind.DIRECTIVE
+                and self._peek().text != ".align"
+            ):
+                ss_tok = self._expect(TokenKind.DIRECTIVE)
+                ptr_state_space = StateSpace.from_ptx(ss_tok.text)
+                self._skip_newlines_and_comments()
             # Optional .align
             if (
                 self._peek_kind() == TokenKind.DIRECTIVE
