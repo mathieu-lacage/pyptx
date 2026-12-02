@@ -234,14 +234,19 @@ Three NVCC behaviors surprise people; none of them affect internal calls.
 
 The scalar path is proven end-to-end; the following are not supported yet:
 
-- A device function calling another device function.
-- `pred` parameters or returns; pointer, aggregate, or 128-bit parameters.
-- More than one return value, or returning from Python control flow —
+- **A device function calling another device function.** Not an ABI
+  restriction — the call-site machinery supports it — but the tracing API
+  does not thread one device function's trace into another's yet, so it is
+  rejected explicitly rather than mis-traced. This is the next addition
+  planned.
+- **`pred` parameters or returns; pointer, aggregate, or 128-bit
+  parameters.** The verified callseq ABI covers plain `.bN` scalars. Each
+  of these needs its own param-ABI variant — predicates cannot cross the
+  `.param` interface and must ride a `.b8`, pointers need address-space
+  qualifiers, aggregates need alignment rules. All are incremental
+  additions on the same skeleton and can be layered on later.
+- **More than one return value, or returning from Python control flow —**
   write explicit control flow with `ptx` primitives instead.
-
-These track the device-functions plan (`pyptx_device_functions_plan.md` in
-the repository root), which also documents the experiments behind the ABI
-table above.
 
 ## Reference
 
