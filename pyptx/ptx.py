@@ -150,6 +150,19 @@ def _emit(
     else:
         issues = validate_or_raise(inst)
 
+    # Family-specific target check (pyptx-nvfp4.md §3.3): a spec that
+    # names an `a`-suffix target (sm_90a, sm_100a, sm_120a) is only
+    # assembled on targets of that family. Surfaced at trace time as a
+    # warning (error once promoted — plan step 7). The ptx.inst escape
+    # hatch skips it, matching its advisory-validation contract.
+    if not via_escape_hatch:
+        target = getattr(ctx, "target", None)
+        if target is not None:
+            from pyptx.spec.validate import check_family_target
+            issues = issues + check_family_target(
+                inst, target, getattr(ctx, "ptx_version", None)
+            )
+
     if issues:
         bucket = getattr(ctx, "validation_issues", None)
         if bucket is None:
@@ -5009,6 +5022,50 @@ def _register_wrapper_overloads() -> None:
         description="tcgen05.mma (Blackwell)",
         since_version=(8, 7),
         arch="sm_100a",
+    ))
+
+    # mma.sync with .kind::mxf4 / .kind::mxf4nvf4 / .kind::mxf8f6f4 +
+    # .block_scale (warp-scope block-scaled MMA, NVFP4/MX formats).
+    # The classic mma base spec covers the 4-operand forms; this
+    # overload covers the 8-operand block-scaled ones. Per PTX ISA
+    # 9.7.16.4: shape m16n8k64 for the FP4 kinds, m16n8k32 for
+    # mxf8f6f4; .scale_vec_size is optional in the grammar (implied 2X
+    # for mxf4, 1X for mxf8f6f4) but the typed wrapper always emits it
+    # explicitly. Requires sm_120a (sm_120f from PTX ISA 8.8).
+    register_overload(InstructionSpec(
+        opcode="mma",
+        modifier_groups=(
+            ModifierGroup("sync", (".sync",), required=True),
+            ModifierGroup("aligned", (".aligned",), required=True),
+            ModifierGroup("shape", (".m16n8k32", ".m16n8k64"), required=True),
+            ModifierGroup("alayout", (".row",), required=True),
+            ModifierGroup("blayout", (".col",), required=True),
+            ModifierGroup("kind", (
+                ".kind::mxf4", ".kind::mxf4nvf4", ".kind::mxf8f6f4",
+            ), required=True),
+            ModifierGroup("block_scale", (".block_scale",), required=True),
+            ModifierGroup("scale_vec", (
+                ".scale_vec::1X", ".scale_vec::2X", ".scale_vec::4X",
+            )),
+            ModifierGroup("dtype_d", (".f32",), required=True),
+            ModifierGroup("dtype_a", (
+                ".e2m1", ".e4m3", ".e5m2", ".e3m2", ".e2m3",
+            ), required=True),
+            ModifierGroup("dtype_b", (
+                ".e2m1", ".e4m3", ".e5m2", ".e3m2", ".e2m3",
+            ), required=True),
+            ModifierGroup("dtype_c", (".f32",), required=True),
+            ModifierGroup("scale_type", (".ue8m0", ".ue4m3"), required=True),
+        ),
+        operand_pattern=(
+            "d, a, b, c, scaleAData, {byteIdA, threadIdA}, "
+            "scaleBData, {byteIdB, threadIdB}"
+        ),
+        min_operands=8,
+        max_operands=8,
+        description="Block-scaled warp MMA: NVFP4/MX formats (sm_120a)",
+        since_version=(8, 7),
+        arch="sm_120a",
     ))
 
 

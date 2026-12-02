@@ -44,7 +44,12 @@ class InstructionSpec:
         max_operands: Maximum number of operands.
         description: One-line description of the instruction.
         since_version: (major, minor) PTX version that introduced it.
-        arch: Required architecture (e.g. 'sm_90a'), or None if universal.
+        arch: Architecture(s) the variant assembles on, or None if
+            universal. A plain target (``"sm_90"``) records the
+            introducing generation; an ``a``/``f``-suffix target
+            (``"sm_120a"``) is family-specific. Some family features
+            span several families (``setmaxnreg``: sm_90a, sm_100a,
+            sm_101a, sm_120a) — list them all as a tuple.
     """
 
     opcode: str
@@ -54,7 +59,7 @@ class InstructionSpec:
     max_operands: int = 0
     description: str = ""
     since_version: tuple[int, int] = (1, 0)
-    arch: str | None = None
+    arch: str | tuple[str, ...] | None = None
 
 
 # ---------------------------------------------------------------------------
@@ -452,6 +457,59 @@ _register(
 )
 
 # =========================================================================
+# TENSOR CORES: mma.sync (Volta/Ampere warp-scope, sm_70+)
+# =========================================================================
+
+_MMA_SHAPES = tuple(
+    f".m{m}n{n}k{k}"
+    for (m, n, k) in (
+        (8, 8, 4), (8, 8, 16), (8, 8, 32), (8, 8, 128),
+        (16, 8, 4), (16, 8, 8), (16, 8, 16), (16, 8, 32), (16, 8, 64),
+        (16, 8, 128), (16, 8, 256),
+    )
+)
+_MMA_DTYPES_D = (".f16", ".f32", ".s32", ".f64")
+# Multiplicand types across all classic (non-block-scale) forms. The
+# 6-bit formats appear only under .kind::f8f6f4; FP4 appears under
+# .kind::mxf4 / .kind::mxf4nvf4 (block-scale overload, sm_120a).
+_MMA_DTYPES_AB = (
+    ".f16", ".bf16", ".tf32", ".e4m3", ".e5m2", ".e2m1", ".e2m3", ".e3m2",
+    ".s8", ".u8", ".s4", ".u4", ".b1", ".f64",
+)
+_MMA_DTYPES_C = (".f16", ".f32", ".s32", ".f64")
+
+_register(
+    InstructionSpec(
+        opcode="mma",
+        modifier_groups=(
+            ModifierGroup("sync", (".sync",), required=True),
+            ModifierGroup("aligned", (".aligned",), required=True),
+            ModifierGroup("shape", _MMA_SHAPES, required=True),
+            ModifierGroup("satfinite", (".satfinite",)),
+            ModifierGroup("kind", (".kind::f8f6f4",)),
+            ModifierGroup("alayout", (".row", ".col"), required=True),
+            ModifierGroup("blayout", (".row", ".col"), required=True),
+            ModifierGroup("dtype_d", _MMA_DTYPES_D, required=True),
+            ModifierGroup("dtype_a", _MMA_DTYPES_AB, required=True),
+            ModifierGroup("dtype_b", _MMA_DTYPES_AB, required=True),
+            ModifierGroup("dtype_c", _MMA_DTYPES_C, required=True),
+            ModifierGroup("rounding", (".rn", ".rz", ".rm", ".rp")),
+            ModifierGroup("bit_op", (".xor", ".and")),
+            ModifierGroup("popc", (".popc",)),
+        ),
+        operand_pattern="d, a, b, c",
+        min_operands=4,
+        max_operands=4,
+        description=(
+            "Warp-scope matrix multiply-accumulate (Volta/Ampere). "
+            "Block-scaled variants (.kind::mxf4nvf4 + .block_scale) are a "
+            "separate sm_120a overload with 8 operands."
+        ),
+        since_version=(6, 4),
+    ),
+)
+
+# =========================================================================
 # HOPPER (sm_90a, PTX 7.8 / 8.0+)
 # =========================================================================
 
@@ -694,9 +752,9 @@ _register(
         operand_pattern="regCount",
         min_operands=1,
         max_operands=1,
-        description="Dynamically adjust max register count for warpgroup (Hopper)",
+        description="Dynamically adjust max register count for warpgroup",
         since_version=(8, 0),
-        arch="sm_90a",
+        arch=("sm_90a", "sm_100a", "sm_101a", "sm_120a"),
     ),
     InstructionSpec(
         opcode="elect",
