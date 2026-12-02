@@ -1,0 +1,141 @@
+# `pyptx.device_function`
+
+> This page is generated from source docstrings and public symbols.
+
+Device functions: Python-defined PTX ``.func`` definitions.
+
+A :func:`device_function`-decorated Python function is traced once into an
+``ir.nodes.Function`` with ``is_entry=False`` — a ``.visible .func`` in PTX.
+The returned object can be used in two ways:
+
+- **Mode B — intra-module calls (no external toolchain).** Call the object
+  inside a ``@kernel`` body. The call emits an ABI-conformant PTX call site
+  (``call.uni`` inside a callseq block) and the device function's definition
+  is appended to the kernel's module, so a single ``.ptx`` contains the
+  ``.entry`` and every ``.func`` it calls. The existing driver-JIT runtime
+  path (``cuModuleLoadData``) works unchanged.
+
+- **Mode A — CUDA C++ interop (nvcc device linking).** Export the function
+  as a standalone PTX module plus an ``extern "C"`` declaration header, then
+  compile with ``nvcc --device-c`` and device-link with the caller's
+  ``.cu`` translation unit.
+
+Example:
+
+```python
+from pyptx import device_function, reg, ptx
+from pyptx.types import u32
+
+
+@device_function(args=(u32,), return_type=u32)
+def add_one(x):
+    r = reg.scalar(u32)
+    ptx.add(u32, r, x, 1)
+    return r
+```
+
+The emitted PTX conventions match what NVCC itself produces (verified
+against CUDA 13.3 / sm_120):
+
+- Device-function parameters are declared as untyped ``.param .bN`` slots;
+  the access width in ``ld.param`` / ``st.param`` carries the interpretation.
+- The return value goes through a leading ``(.param .bN <fn>_retval0)``
+  group, written with ``st.param`` before ``ret``.
+- A call site is a ``{ ... }`` block of local ``.param`` declarations with
+  ``st.param`` marshalling, ``call.uni (retval0), name, (param0, ...);`` and
+  ``ld.param`` for the result. Block-local names may repeat across callseq
+  blocks (NVCC does the same).
+
+## Public API
+
+- [`DeviceFunction`](#devicefunction)
+- [`device_function`](#device-function)
+
+<a id="devicefunction"></a>
+
+## `DeviceFunction`
+
+- Kind: `class`
+
+```python
+class DeviceFunction(fn: 'Callable', args: 'tuple[PtxType, ...]', return_type: 'PtxType | None', arch: 'str | None' = None, version: 'tuple[int, int] | None' = None) -> 'None'
+```
+
+A traced PTX device function. Create with :func:`device_function`.
+
+### Members
+
+#### `function() -> 'Function'`
+
+- Kind: `method`
+
+Trace (once) and return the ``ir.nodes.Function``.
+
+The node has ``is_entry=False`` and external (``.visible``) linkage.
+The frozen result is cached and safe to share across modules.
+
+#### `module(*, arch: 'str | None' = None, version: 'tuple[int, int] | None' = None) -> 'Module'`
+
+- Kind: `method`
+
+Build a standalone PTX module containing this device function.
+
+#### `ptx(*, arch: 'str | None' = None, version: 'tuple[int, int] | None' = None) -> 'str'`
+
+- Kind: `method`
+
+Emit the device function as standalone PTX text.
+
+#### `cuda_declaration() -> 'str'`
+
+- Kind: `method`
+
+Generate the ``extern "C" __device__`` declaration for this function.
+
+The declaration binds to the *unmangled* symbol (verified: NVCC keeps
+``extern "C" __device__`` functions unmangled in SASS while kernels
+are C++-mangled), so it must stay ``extern "C"``.
+
+#### `export(*, path: 'str | None' = None, header: 'str | None' = None, arch: 'str | None' = None, version: 'tuple[int, int] | None' = None) -> 'None'`
+
+- Kind: `method`
+
+Export the device function as a PTX file and/or a CUDA header.
+
+Args:
+    path: destination for the standalone ``.ptx`` module.
+    header: destination for the ``extern "C"`` ``.cuh`` declaration.
+    arch: target arch, e.g. ``"sm_120"`` (falls back to the
+        decorator's ``arch=``).
+    version: PTX ISA version override.
+
+<a id="device-function"></a>
+
+## `device_function`
+
+- Kind: `function`
+
+```python
+device_function(args: 'tuple[PtxType, ...]', return_type: 'PtxType | None' = None, *, arch: 'str | None' = None, version: 'tuple[int, int] | None' = None) -> 'Callable[[Callable], DeviceFunction]'
+```
+
+Decorate a Python function as a reusable PTX device function.
+
+The body is written with the same explicit PTX DSL as kernels
+(``ptx.*``, ``reg.*``). Parameters bind to registers loaded from the
+declared scalar ``.param`` slots; the body returns the ``Reg`` holding
+the result (or nothing for ``return_type=None``).
+
+Args:
+    args: one scalar PtxType per positional parameter, in order.
+    return_type: scalar PtxType of the return value, or None for void.
+    arch: optional default target for Mode A export (e.g. "sm_120").
+    version: optional PTX ISA version override for Mode A export.
+
+Example:
+
+    @device_function(args=(u32,), return_type=u32)
+    def add_one(x):
+        r = reg.scalar(u32)
+        ptx.add(u32, r, x, 1)
+        return r
