@@ -434,8 +434,9 @@ def cvt_sweep_kernel(pairs, out):
 def nvfp4_mma_smem_kernel(tile_g, b_frag, scale_a, scale_b, c_frag, d_out):
     """Same mma as nvfp4_mma_kernel but the A fragment comes from smem
     through ldmatrix.x4: the 16x64 FP4 tile is 16 rows of 32 bytes;
-    lane l stages half-row l (16 bytes), and ldmatrix.x4 distributes the
-    32 half-rows into the exact m16n8k64 e2m1 A-fragment layout."""
+    lane l stages half-row l (16 bytes), then supplies the canonical
+    m16n8k16-style address so ldmatrix.x4 deals the 32 half-rows into
+    the exact m16n8k64 e2m1 A-fragment layout."""
     ptrs = _load_param_ptrs(("tile_g", "b_frag", "scale_a", "scale_b", "c_frag", "d_out"))
     lane = reg.scalar(u32)
     ptx.inst.mov.u32(lane, ptx.special.laneid())
@@ -463,10 +464,31 @@ def nvfp4_mma_smem_kernel(tile_g, b_frag, scale_a, scale_b, c_frag, d_out):
     ptx.inst.st.shared_.v4.u32(ptx.addr(dst), [t0, t1, t2, t3])
     ptx.bar.sync(0)
 
-    # ldmatrix.x4: lane l's source address is smem + l*16.
+    # ldmatrix.x4 address pattern — same as the canonical m16n8k16 A
+    # load, because the packed 16x64 FP4 tile is byte-for-byte a 16x16
+    # b16 tile (16 rows of 32 bytes). Lane 8m+s supplies the 16-byte
+    # group at tile offset 32*s + 16*(m>>1) + 256*(m&1): row s,
+    # k-half (m>>1), row-block (m&1). ldmatrix deals each group to the
+    # four lanes of a quad, so a0..a3 match the direct u32 loads.
+    s7 = reg.scalar(u32)
+    ptx.inst.and_.b32(s7, lane, 7)
+    m3 = reg.scalar(u32)
+    ptx.inst.shr.u32(m3, lane, 3)
+    par = reg.scalar(u32)
+    ptx.inst.and_.b32(par, m3, 1)
+    half = reg.scalar(u32)
+    ptx.inst.shr.u32(half, m3, 1)
+    grp = reg.scalar(u32)
+    ptx.inst.shl.b32(grp, s7, 1)        # 2*s
+    tmp = reg.scalar(u32)
+    ptx.inst.shl.b32(tmp, par, 4)       # 16*(m & 1)
+    ptx.inst.add.u32(grp, grp, tmp)
+    ptx.inst.add.u32(grp, grp, half)    # + (m >> 1)
     src = reg.scalar(b64)
     ptx.inst.mov.u64(src, sA)
-    ptx.inst.add.s64(src, src, off16)
+    off_g = reg.scalar(b64)
+    ptx.inst.mul.wide.u32(off_g, grp, 16)
+    ptx.inst.add.s64(src, src, off_g)
     a0, a1, a2, a3 = (reg.scalar(b32) for _ in range(4))
     ptx.ldmatrix(dst=[a0, a1, a2, a3], src=ptx.addr(src), layout="m8n8.x4")
 
