@@ -1,6 +1,8 @@
 # pyptx: `DeviceFunction.specialize(**kw)` — kernel-style template parameters (plan, 2026-12-02)
 
-Status: draft for review. Nothing is changed in the fork yet.
+Status: implemented on `device-functions` (commits `9eb4ea9`, `f673672`,
+`7992dd2`, `e8f4c39`); the toolchain-gated tests in step 3 were verified by
+inspection only — they skip where ptxas/nvcc/GPU are absent.
 
 Target: `mathieu-lacage/pyptx`, branch `device-functions`, head `faea463` ("GPU-less linking via
 nvJitLink; friendly missing/duplicate errors"). This delivers the item deferred in
