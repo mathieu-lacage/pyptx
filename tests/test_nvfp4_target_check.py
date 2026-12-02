@@ -1,11 +1,12 @@
 """Family-specific target check + the block-scaled mma spec.
 
-Plan: pyptx-nvfp4.md §3.3 (step 2).
+Plan: pyptx-nvfp4.md §3.3 (step 2) and step 7 (strict default).
 
 A spec that names an ``a``-suffix target (``sm_120a``) describes a
 family-specific feature: ptxas rejects it when the module targets a
 plain or foreign family. The validator surfaces that mismatch at trace
-time — as a warning until promoted (plan step 7).
+time — a strict-mode error by default (step 7);
+``set_family_target_check_error(False)`` downgrades to a warning.
 
 The block-scaled ``mma.sync`` overload (kind::mxf4 / mxf4nvf4 /
 mxf8f6f4 + .block_scale) is the motivating case: 8 operands, arch
@@ -121,18 +122,20 @@ def test_multi_family_feature():
 
 
 # ---------------------------------------------------------------------------
-# check_family_target via the trace (warning phase)
+# check_family_target via the trace (error default; opt-out warning phase)
 # ---------------------------------------------------------------------------
 
 @pytest.fixture(autouse=True)
 def _restore_check_mode():
     yield
+    set_family_target_check_error(True)  # the step-7 default
+
+
+def test_family_mismatch_warns_in_lenient_phase():
+    # setmaxnreg spec lists (sm_90a, sm_100a, sm_101a, sm_120a);
+    # sm_120 is none of those → FamilyTargetWarning when opted out.
     set_family_target_check_error(False)
 
-
-def test_family_mismatch_warns_at_trace_time():
-    # setmaxnreg spec lists (sm_90a, sm_100a, sm_101a, sm_120a);
-    # sm_120 is none of those → FamilyTargetWarning.
     @kernel(arch="sm_120", grid=(1, 1, 1), block=(128, 1, 1))
     def k():
         ptx.setmaxnreg(240, inc=True)
@@ -173,7 +176,20 @@ def test_foreign_family_mismatch_warns():
         k._trace()
 
 
-def test_promoted_check_raises(set_family_check=None):
+def test_family_mismatch_raises_by_default():
+    # Step 7: no opt-in needed — the strict check is the default.
+    @kernel(arch="sm_120", grid=(1, 1, 1), block=(128, 1, 1))
+    def k():
+        ptx.setmaxnreg(240, inc=True)
+        ptx.ret()
+
+    from pyptx.spec.validate import PtxValidationError
+    with pytest.raises(PtxValidationError, match="requires target"):
+        k._trace()
+
+
+def test_promoted_check_raises():
+    # The explicit opt-in (pre-step-7 spelling) still works.
     set_family_target_check_error(True)
 
     @kernel(arch="sm_120", grid=(1, 1, 1), block=(128, 1, 1))

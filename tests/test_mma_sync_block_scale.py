@@ -252,15 +252,29 @@ def test_nvfp4_form_fine_on_default_87():
 
 
 # ---------------------------------------------------------------------------
-# Target check integration: plain sm_120 warns
+# Target check integration: plain sm_120 raises (step 7 default) / warns
+# when the lenient phase is restored
 # ---------------------------------------------------------------------------
 
-def test_block_scale_on_plain_sm_120_warns():
-    import warnings as _w
+def test_block_scale_on_plain_sm_120_raises():
+    # Step 7: the family-target check is a strict-mode error by default.
+    from pyptx.spec.validate import PtxValidationError
 
-    with pytest.warns(FamilyTargetWarning, match="sm_120a"):
+    with pytest.raises(PtxValidationError, match="sm_120a"):
         _emit_ptx(_kernel("mxf4nvf4", scale_vec=4, dtype_scale=ue4m3,
                           arch="sm_120"))
+
+
+def test_block_scale_on_plain_sm_120_warns_when_lenient():
+    from pyptx.spec.validate import set_family_target_check_error
+
+    set_family_target_check_error(False)
+    try:
+        with pytest.warns(FamilyTargetWarning, match="sm_120a"):
+            _emit_ptx(_kernel("mxf4nvf4", scale_vec=4, dtype_scale=ue4m3,
+                              arch="sm_120"))
+    finally:
+        set_family_target_check_error(True)
 
 
 # ---------------------------------------------------------------------------

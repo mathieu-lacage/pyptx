@@ -729,10 +729,11 @@ def validate_or_raise(inst: Instruction) -> list[ValidationIssue]:
 # for a plain ``sm_120`` module is rejected by ptxas. The check below
 # surfaces that mismatch at trace time instead.
 #
-# The check starts as a *warning* so existing kernels keep passing, and
-# becomes a strict-mode error once the fork's own corpus and examples
-# trace clean with it (plan step 7). Until then
-# ``set_family_target_check_error(True)`` opts in early.
+# The check is a *strict-mode error* by default (plan step 7): a family
+# mismatch is almost certainly a bug, and the fork's corpus and examples
+# trace clean with the check on. ``set_family_target_check_error(False)``
+# restores the earlier lenient warning behavior if a legacy corpus needs
+# to keep tracing.
 # ---------------------------------------------------------------------------
 
 
@@ -740,19 +741,24 @@ class FamilyTargetWarning(UserWarning):
     """A family-specific feature is used on a target that lacks it.
 
     Example: ``mma.sync`` with ``.kind::mxf4nvf4`` (spec arch
-    ``sm_120a``) traced for a plain ``sm_120`` module.
+    ``sm_120a``) traced for a plain ``sm_120`` module. Raised as a
+    :class:`PtxValidationError` in strict mode unless
+    :func:`set_family_target_check_error(False)` restored the lenient
+    warning behavior.
     """
 
 
-_family_target_as_error: bool = False
+_family_target_as_error: bool = True
 
 
 def set_family_target_check_error(enabled: bool) -> None:
-    """Promote the family-target check from warning to error.
+    """Control whether the family-target check is an error or a warning.
 
-    After this, a family-specific feature on a target that lacks it is a
-    strict-mode exception (and a plain issue otherwise), matching the
-    other error-severity validation behavior.
+    The default is ``True``: a family-specific feature on a target that
+    lacks it is a strict-mode exception (and a plain error-severity
+    issue otherwise), matching the other error-severity validation
+    behavior. Pass ``False`` to downgrade mismatches to
+    :class:`FamilyTargetWarning` — the pre-step-7 lenient behavior.
     """
     global _family_target_as_error
     _family_target_as_error = bool(enabled)
