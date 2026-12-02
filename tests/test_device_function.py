@@ -758,6 +758,118 @@ class TestSpecialize:
 
 
 # ---------------------------------------------------------------------------
+# Specialize integration: variants in kernels and device->device calls
+# ---------------------------------------------------------------------------
+
+
+@device_function(args=(u32,), return_type=u32)
+def spec_scale(x, *, SCALE=2):
+    r = reg.scalar(u32)
+    ptx.add(u32, r, x, SCALE)
+    return r
+
+
+spec_scale_x2 = spec_scale.specialize(SCALE=2)
+spec_scale_x4 = spec_scale.specialize(SCALE=4)
+
+
+@kernel(
+    raw_params=(("u64.ptr.global.palign1", "out"),),
+    block=(256, 1, 1),
+    arch="sm_90",
+)
+def call_two_variants(out):
+    g = _global_out()
+    tid = reg.from_(ptx.special.tid.x(), u32)
+    y = spec_scale_x4(tid)
+    z = spec_scale_x2(y)
+    off = reg.scalar(u64)
+    ptx.inst.mul.wide.u32(off, tid, 4)
+    addr = reg.scalar(u64)
+    ptx.add(u64, addr, g, off)
+    ptx.inst.st.global_.u32(ptx.addr(addr), z)
+    ptx.ret()
+
+
+@device_function(args=(u32,), return_type=u32)
+def spec_inner(x, *, K=1):
+    r = reg.scalar(u32)
+    ptx.add(u32, r, x, K)
+    return r
+
+
+spec_inner_x5 = spec_inner.specialize(K=5)
+
+
+@device_function(args=(u32,), return_type=u32)
+def spec_outer(x):
+    y = spec_inner_x5(x)
+    r = reg.scalar(u32)
+    ptx.add(u32, r, y, 2)
+    return r
+
+
+@kernel(
+    raw_params=(("u64.ptr.global.palign1", "out"),),
+    block=(256, 1, 1),
+    arch="sm_90",
+)
+def call_spec_outer(out):
+    g = _global_out()
+    tid = reg.from_(ptx.special.tid.x(), u32)
+    y = spec_outer(tid)
+    off = reg.scalar(u64)
+    ptx.inst.mul.wide.u32(off, tid, 4)
+    addr = reg.scalar(u64)
+    ptx.add(u64, addr, g, off)
+    ptx.inst.st.global_.u32(ptx.addr(addr), y)
+    ptx.ret()
+
+
+class TestSpecializeIntegration:
+    def test_kernel_declares_both_variants_extern(self):
+        text = emit(call_two_variants.module())
+        decls = re.findall(r"\.extern \.func (?:\([^)]*\) )?(\w+)", text)
+        assert sorted(decls) == ["spec_scale_SCALE2", "spec_scale_SCALE4"]
+        assert ".visible .func" not in text
+
+    def test_callseqs_reference_both_symbols(self):
+        text = emit(call_two_variants.module())
+        assert "call.uni (retval0), spec_scale_SCALE4, (param0);" in text
+        assert "call.uni (retval0), spec_scale_SCALE2, (param0);" in text
+
+    def test_kernel_module_roundtrip(self):
+        text = emit(call_two_variants.module())
+        assert emit(parse(text)) == text
+
+    def test_d2d_outer_declares_specialized_inner(self):
+        text = spec_outer.ptx(arch="sm_90")
+        assert (
+            ".extern .func (.param .b32 func_retval0) spec_inner_K5\n"
+            "(\n"
+            "\t.param .b32 spec_inner_K5_param_0\n"
+            ")\n"
+            ";"
+        ) in text
+        assert "call.uni (retval0), spec_inner_K5, (param0);" in text
+        assert ".visible .func spec_inner" not in text
+        # The outer's own definition keeps its un-mangled name.
+        assert ".visible .func (.param .b32 spec_outer_retval0) spec_outer(" in text
+
+    def test_variant_definitions_resolve_their_externs(self):
+        from pyptx.kernel import _unresolved_externs
+
+        assert sorted(_unresolved_externs(call_two_variants.module())) == [
+            "spec_scale_SCALE2",
+            "spec_scale_SCALE4",
+        ]
+        assert _unresolved_externs(call_spec_outer.module()) == ("spec_outer",)
+        # Each variant definition module resolves everything it references.
+        assert _unresolved_externs(spec_scale_x4.module(arch="sm_90")) == ()
+        assert _unresolved_externs(spec_inner_x5.module(arch="sm_90")) == ()
+
+
+# ---------------------------------------------------------------------------
 # P3 (external use): export
 # ---------------------------------------------------------------------------
 
@@ -939,6 +1051,37 @@ class TestPtxas:
         assert result.returncode == 0, result.stderr
 
 
+    @pytest.mark.skipif(_nvcc is None, reason="nvcc not in PATH")
+    def test_kernel_with_variant_calls_reloc_compiles(self, tmp_path):
+        # The kernel references both specialized variants (extern decls);
+        # relocatable compilation is the assemble gate.
+        result = _device_compile(
+            emit(call_two_variants.module()), tmp_path / "spec_k.o"
+        )
+        assert result.returncode == 0, result.stderr
+
+    @pytest.mark.skipif(_nvcc is None, reason="nvcc not in PATH")
+    def test_d2d_with_specialized_inner_reloc_compiles(self, tmp_path):
+        result = _device_compile(spec_outer.ptx(arch="sm_90"), tmp_path / "spec_d2d.o")
+        assert result.returncode == 0, result.stderr
+
+    @pytest.mark.parametrize(
+        "v", [spec_scale_x2, spec_scale_x4, spec_inner_x5], ids=lambda v: v._name
+    )
+    def test_variant_definition_modules_assemble(self, v, tmp_path):
+        import subprocess
+
+        path = tmp_path / f"{v._name}.ptx"
+        v.export(path=str(path), arch="sm_90")
+        out = tmp_path / f"{v._name}.cubin"
+        result = subprocess.run(
+            [_ptxas, "-arch=sm_90", "-o", str(out), str(path)],
+            capture_output=True,
+            text=True,
+        )
+        assert result.returncode == 0, result.stderr
+
+
 def _gpu_available() -> bool:
     """True when a CUDA driver context can be created (no third-party deps)."""
     try:
@@ -1113,6 +1256,21 @@ class TestLink:
         with pytest.raises(ValueError, match="unknown input kind"):
             link([add_one.ptx(arch="sm_90"), (b"\x7fELF", "bogus")], arch="sm_90")
 
+    def test_variants_link_with_their_definitions(self):
+        cubin = link(
+            [
+                emit(call_two_variants.module()),
+                spec_scale_x2.ptx(arch="sm_90"),
+                spec_scale_x4.ptx(arch="sm_90"),
+            ],
+            arch="sm_90",
+        )
+        assert cubin.startswith(b"\x7fELF")
+
+    def test_missing_variant_definitions_named_in_error(self):
+        with pytest.raises(RuntimeError, match="spec_scale_SCALE"):
+            link([emit(call_two_variants.module())], arch="sm_90")
+
 
 @pytest.mark.skipif(not _gpu_available(), reason="no CUDA device visible")
 class TestDriverExecution:
@@ -1151,6 +1309,36 @@ class TestDriverExecution:
         for i in range(256):
             (v,) = struct.unpack_from("<I", data, i * 4)
             assert v == i + 3, f"lane {i}: {v}"
+
+    def test_kernel_calling_two_variants(self):
+        # out[i] = 2*(4*i + 1) + 1 = 8*i + 3: both variants linked and used.
+        data = _launch_linked(
+            [
+                emit(call_two_variants.module()),
+                spec_scale_x2.ptx(arch="sm_90"),
+                spec_scale_x4.ptx(arch="sm_90"),
+            ],
+            "call_two_variants",
+            256 * 4,
+        )
+        for i in range(256):
+            (v,) = struct.unpack_from("<I", data, i * 4)
+            assert v == 8 * i + 3, f"lane {i}: {v}"
+
+    def test_d2d_with_specialized_inner(self):
+        # out[i] = 5*i + 3 (the specialized inner adds 5, the outer adds 2).
+        data = _launch_linked(
+            [
+                emit(call_spec_outer.module()),
+                spec_outer.ptx(arch="sm_90"),
+                spec_inner_x5.ptx(arch="sm_90"),
+            ],
+            "call_spec_outer",
+            256 * 4,
+        )
+        for i in range(256):
+            (v,) = struct.unpack_from("<I", data, i * 4)
+            assert v == 5 * i + 3, f"lane {i}: {v}"
 
     @pytest.mark.skipif(_nvcc is None, reason="nvcc not in PATH")
     def test_link_with_cpp_compiled_definition(self, tmp_path):
