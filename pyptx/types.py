@@ -89,6 +89,9 @@ e5m2 = PtxType("e5m2", 8)
 # a .b8 holds two (the cvt.e2m1x2 destination). The type exists for
 # instruction modifiers and spec validation, not for reg.scalar().
 e2m1 = PtxType("e2m1", 4)
+# 6-bit formats: the f6 slots of the mxf8f6f4 kind (and cvt f6x2 forms).
+e2m3 = PtxType("e2m3", 6)
+e3m2 = PtxType("e3m2", 6)
 # Scale formats: unsigned 8-bit elements that live packed four-to-a-.b32
 # in the block-scaled mma.sync scale operands.
 ue4m3 = PtxType("ue4m3", 8)
@@ -111,7 +114,8 @@ _BY_NAME: dict[str, PtxType] = {t.name: t for t in [
     s8, s16, s32, s64,
     f16, f16x2, bf16, bf16x2, tf32, f32, f64,
     e4m3, e5m2,
-    e2m1, ue4m3, ue8m0,
+    e2m1, e2m3, e3m2,
+    ue4m3, ue8m0,
     e2m1x2, e4m3x2, e5m2x2,
     pred,
 ]}
