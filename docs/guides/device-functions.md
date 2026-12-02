@@ -32,76 +32,9 @@ becomes the function's return value: pyptx emits the `st.param` + `ret`
 sequence for you. A `return_type=None` function is a void function and
 returns nothing.
 
-Arguments and return types are signature types: scalar PTX types
-(`u32`, `s64`, `f32`, `f64`, ...), `pred`, `Ptr(T)`, `Struct`, or a tuple
-of types for multiple return values (see below). Device functions are
-traced exactly once — there are no template parameters to specialize on.
-
-## Signature Types
-
-Beyond plain scalars, four more parameter/return kinds are supported,
-each with an ABI verified against NVCC 13.3 on `sm_120`:
-
-**Predicates.** `pred` binds to a predicate register in the body and to a
-`bool` in the generated C++ header. It crosses `.param` as a 0/1
-`.b32` slot:
-
-```python
-from pyptx.types import pred, u32
-
-@device_function(args=(pred, u32), return_type=pred)
-def flag_and_nonzero(flag, x):
-    p = reg.scalar(pred)
-    ptx.inst.setp.ge.u32(p, x, 1)
-    q = reg.scalar(pred)
-    ptx.and_(pred, q, flag, p)     # and.pred
-    return q
-```
-
-**Pointers.** `Ptr(u32)` is `unsigned int*` in the header. In PTX the
-value is a plain 64-bit generic address — NVCC passes device-function
-pointer parameters as `.param .b64` slots with no `.ptr` qualifier:
-
-```python
-from pyptx.types import Ptr
-
-@device_function(args=(Ptr(u32), u32))
-def poke(p, v):
-    ptx.inst.st.global_.u32(ptx.addr(p), v)
-```
-
-**Structs.** A `Struct` passes by value through a single
-`.param .align A .b8 name[size]` slot. In the body it binds to a tuple of
-registers, one per field; at a call site you pass a tuple of registers;
-field access is piecewise at C-layout offsets. The generated header
-emits the matching `struct` definition:
-
-```python
-from pyptx.types import Struct
-
-upair = Struct("upair", (("lo", u32), ("hi", u32)))
-
-@device_function(args=(upair,), return_type=upair)
-def swap_pair(pr):
-    a, b = pr                    # pr is a tuple of registers
-    return (b, a)                # tuple of registers, in field order
-```
-
-**Multiple return values.** Give a tuple as `return_type`; it becomes an
-anonymous `struct <fn>_ret` in the header and a tuple of registers in
-the body:
-
-```python
-@device_function(args=(u32, u32), return_type=(u32, u32))
-def minmax(a, b):
-    lo = reg.scalar(u32)
-    ptx.inst.min.u32(lo, a, b)
-    hi = reg.scalar(u32)
-    ptx.inst.max.u32(hi, a, b)
-    return (lo, hi)
-
-lo, hi = minmax(x, y)            # at a call site
-```
+Arguments and return types are scalar PTX types (`u32`, `s64`, `f32`,
+`f64`, ...). Device functions are traced exactly once — there are no
+template parameters to specialize on.
 
 ## Internal Calls: From a Kernel
 
@@ -245,20 +178,6 @@ extern "C" __device__
 unsigned int add_one(unsigned int x);
 ```
 
-Functions with `Struct` parameters or returns get the matching `struct`
-definition emitted above the declaration (and tuple returns an anonymous
-`struct <fn>_ret`), so the header is self-contained:
-
-```cpp
-struct upair {
-    unsigned int lo;
-    unsigned int hi;
-};
-
-extern "C" __device__
-struct upair swap_pair(struct upair pr);
-```
-
 Any CUDA C++ translation unit can now call it. The caller only needs the
 declaration — put it in its own `.cu` (see the inlining note below):
 
@@ -302,9 +221,6 @@ The generated PTX matches what NVCC itself emits (verified against CUDA
 | Convention | Value |
 |---|---|
 | Parameter slots | untyped `.param .bN` — the `ld.param`/`st.param` access width carries the type |
-| `pred` | rides a `.b32` slot: `ld.param.s8` + `setp` inbound, `selp.b32` + `st.param.b32` outbound |
-| Pointers | plain `.param .b64` generic addresses — no `.ptr` qualifier |
-| Structs / multi-return | single `.param .align A .b8 name[size]` slot, accessed piecewise at field offsets |
 | Return value | leading `(.param .bN <fn>_retval0)` group, written with `st.param` before `ret`; void functions carry none |
 | Call site | `call.uni (ret), name, (args);` inside a `{ // callseq }` block (no `(ret)` group for void) |
 | Symbol naming | `extern "C"` device functions are unmangled |
@@ -335,14 +251,14 @@ Three NVCC behaviors surprise people; none of them affect internal calls.
 
 ## Limitations
 
-The verified ABI covers scalars of all supported widths, `pred`,
-pointers, structs of scalar/pointer fields, and multiple return values.
+The verified ABI covers plain `.bN` scalars of all supported widths.
 Not supported:
 
-- **128-bit scalar parameters or returns** (`b128`) — no verified ABI
-  slot convention for them yet.
-- **Nested structs, or `pred` struct fields** — struct fields must be
-  scalars or pointers; `pred` cannot ride a byte-array slot.
+- **`pred` parameters or returns; pointer, aggregate, or multiple
+  return values; 128-bit scalars.** Each needs its own param-ABI variant
+  (predicates cannot cross the `.param` interface directly, pointers need
+  address-space handling, aggregates need alignment rules). All are
+  incremental additions on the same skeleton and can be layered on later.
 - **Returning from Python control flow** — a device-function body has a
   single exit: return once at the end. Write explicit control flow with
   `ptx` primitives (labels and `bra`) inside the body instead.

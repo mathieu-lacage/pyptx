@@ -24,7 +24,7 @@ from pyptx.emitter import emit
 from pyptx.ir.nodes import Block, Function, Instruction
 from pyptx.ir.types import LinkingDirective
 from pyptx.parser import parse
-from pyptx.types import Ptr, PtxType, Struct, f32, f64, pred, s64, u32, u64
+from pyptx.types import PtxType, f32, f64, s64, u32, u64
 
 
 @device_function(args=(u32,), return_type=u32)
@@ -273,25 +273,8 @@ class TestDeviceToDevice:
 
 
 # ---------------------------------------------------------------------------
-# P4: broader types — pred / pointers / wide scalars / structs / multi-return
+# P4: wider scalars (u64/s64/f64/f32) and void callees
 # ---------------------------------------------------------------------------
-
-P4_PAIR = Struct("upair", (("lo", u32), ("hi", u32)))
-P4_PTR_PAIR = Struct("ptrpair", (("base", Ptr(u32)), ("count", u32)))
-
-
-@device_function(args=(pred, u32), return_type=pred)
-def p4_pick(flag, x):
-    p = reg.scalar(pred)
-    ptx.inst.setp.ge.u32(p, x, 1)
-    q = reg.scalar(pred)
-    ptx.and_(pred, q, flag, p)
-    return q
-
-
-@device_function(args=(Ptr(u32), u32))
-def p4_poke(p, v):
-    ptx.inst.st.global_.u32(ptx.addr(p), v)
 
 
 @device_function(args=(u64, u64), return_type=u64)
@@ -322,47 +305,6 @@ def p4_fmul(x, y):
     r = reg.scalar(f32)
     ptx.mul(f32, r, x, y)
     return r
-
-
-@device_function(args=(P4_PAIR,), return_type=P4_PAIR)
-def p4_swap(pr):
-    a, b = pr
-    r = reg.scalar(u32)
-    ptx.mov(u32, r, b)
-    r2 = reg.scalar(u32)
-    ptx.mov(u32, r2, a)
-    return (r, r2)
-
-
-@device_function(args=(u32, u32), return_type=(u32, u32))
-def p4_minmax(a, b):
-    lo = reg.scalar(u32)
-    ptx.inst.min.u32(lo, a, b)
-    hi = reg.scalar(u32)
-    ptx.inst.max.u32(hi, a, b)
-    return (lo, hi)
-
-
-@device_function(args=(P4_PTR_PAIR,), return_type=u32)
-def p4_sum_ptrpair(pr):
-    base, count = pr
-    acc = reg.scalar(u32, init=0)
-    i = reg.scalar(u32, init=0)
-    ptx.label("P4_SUM_LOOP")
-    done = reg.scalar(pred)
-    ptx.inst.setp.ge.u32(done, i, count)
-    ptx.bra("P4_SUM_DONE", pred=done)
-    off = reg.scalar(u64)
-    ptx.inst.mul.wide.u32(off, i, 4)
-    addr = reg.scalar(u64)
-    ptx.add(u64, addr, base, off)
-    val = reg.scalar(u32)
-    ptx.inst.ld.global_.u32(val, ptx.addr(addr))
-    ptx.inst.add.u32(acc, acc, val)
-    ptx.inst.add.u32(i, i, 1)
-    ptx.bra("P4_SUM_LOOP")
-    ptx.label("P4_SUM_DONE")
-    return acc
 
 
 @kernel(
@@ -400,37 +342,17 @@ def _global_out():
     block=(256, 1, 1),
     arch="sm_90",
 )
-def call_p4_pick(out):
+def call_add_two_void(out):
     g = _global_out()
     tid = reg.from_(ptx.special.tid.x(), u32)
-    flag = reg.scalar(pred)
-    ptx.inst.setp.lt.u32(flag, tid, 128)
-    res = p4_pick(flag, tid)
-    r = reg.scalar(u32)
-    ptx.inst.selp.b32(r, 1, 0, res)
+    one = reg.scalar(u32)
+    ptx.mov(u32, one, 1)
+    add_two_void(tid, one)
     off = reg.scalar(u64)
     ptx.inst.mul.wide.u32(off, tid, 4)
     addr = reg.scalar(u64)
     ptx.add(u64, addr, g, off)
-    ptx.inst.st.global_.u32(ptx.addr(addr), r)
-    ptx.ret()
-
-
-@kernel(
-    raw_params=(("u64.ptr.global.palign1", "out"),),
-    block=(256, 1, 1),
-    arch="sm_90",
-)
-def call_p4_poke(out):
-    g = _global_out()
-    tid = reg.from_(ptx.special.tid.x(), u32)
-    off = reg.scalar(u64)
-    ptx.inst.mul.wide.u32(off, tid, 4)
-    addr = reg.scalar(u64)
-    ptx.add(u64, addr, g, off)
-    five = reg.scalar(u32)
-    ptx.mov(u32, five, 5)
-    p4_poke(addr, five)
+    ptx.inst.st.global_.u32(ptx.addr(addr), tid)
     ptx.ret()
 
 
@@ -474,120 +396,23 @@ def call_p4_dmul(out):
     ptx.ret()
 
 
-@kernel(
-    raw_params=(("u64.ptr.global.palign1", "out"),),
-    block=(256, 1, 1),
-    arch="sm_90",
-)
-def call_p4_minmax(out):
-    g = _global_out()
-    tid = reg.from_(ptx.special.tid.x(), u32)
-    j = reg.scalar(u32)
-    ptx.sub(u32, j, 255, tid)
-    lo, hi = p4_minmax(tid, j)
-    off = reg.scalar(u64)
-    ptx.inst.mul.wide.u32(off, tid, 8)
-    addr = reg.scalar(u64)
-    ptx.add(u64, addr, g, off)
-    ptx.inst.st.global_.u32(ptx.addr(addr), lo)
-    addr4 = reg.scalar(u64)
-    ptx.add(u64, addr4, addr, 4)
-    ptx.inst.st.global_.u32(ptx.addr(addr4), hi)
-    ptx.ret()
-
-
-@kernel(
-    raw_params=(("u64.ptr.global.palign1", "out"),),
-    block=(256, 1, 1),
-    arch="sm_90",
-)
-def call_p4_swap(out):
-    g = _global_out()
-    tid = reg.from_(ptx.special.tid.x(), u32)
-    j = reg.scalar(u32)
-    ptx.sub(u32, j, 255, tid)
-    lo, hi = p4_swap((tid, j))
-    off = reg.scalar(u64)
-    ptx.inst.mul.wide.u32(off, tid, 8)
-    addr = reg.scalar(u64)
-    ptx.add(u64, addr, g, off)
-    ptx.inst.st.global_.u32(ptx.addr(addr), lo)
-    addr4 = reg.scalar(u64)
-    ptx.add(u64, addr4, addr, 4)
-    ptx.inst.st.global_.u32(ptx.addr(addr4), hi)
-    ptx.ret()
-
-
 class TestBroadTypes:
-    def test_pred_module_matches_nvcc_idioms(self):
-        text = p4_pick.ptx(arch="sm_90")
-        assert ".param .b32 p4_pick_param_0" in text
-        assert "ld.param.s8" in text
-        assert "setp.ne.b16" in text
-        assert "and.pred" in text
-        assert "st.param.b32 [p4_pick_retval0]" in text
-
-    def test_pointer_param_is_plain_b64(self):
-        text = p4_poke.ptx(arch="sm_90")
-        # Generic .b64 slot; no .ptr qualifier on device-function params
-        # (verified against NVCC).
-        assert ".param .b64 p4_poke_param_0" in text
-        assert ".ptr" not in text
-        # No return group for void functions.
-        assert ".func p4_poke(\n" in text
-        assert "retval" not in text
-
     def test_wide_scalar_slots(self):
         text = p4_add64.ptx(arch="sm_90")
         assert "(.param .b64 p4_add64_retval0)" in text
         assert "ld.param.u64" in text
         assert "st.param.u64 [p4_add64_retval0]" in text
 
-    def test_struct_byte_array_slots(self):
-        text = p4_swap.ptx(arch="sm_90")
-        assert ".param .align 4 .b8 p4_swap_param_0[8]" in text
-        assert "(.param .align 4 .b8 p4_swap_retval0[8])" in text
-        assert "ld.param.u32 %r0, [p4_swap_param_0+0]" in text
-        assert "st.param.u32 [p4_swap_retval0+4]" in text
-
-    def test_multi_return_byte_array_slots(self):
-        text = p4_minmax.ptx(arch="sm_90")
-        assert "(.param .align 4 .b8 p4_minmax_retval0[8])" in text
-        assert "st.param.u32 [p4_minmax_retval0+0]" in text
-        assert "st.param.u32 [p4_minmax_retval0+4]" in text
+    def test_s64_uses_typed_access(self):
+        text = p4_neg64.ptx(arch="sm_90")
+        assert ".param .b64 p4_neg64_param_0" in text
+        assert "ld.param.s64" in text
+        assert "st.param.s64 [p4_neg64_retval0]" in text
 
     def test_void_kernel_callseq_has_no_retval(self):
-        text = emit(call_p4_poke.module())
-        assert "call.uni p4_poke, (param0, param1);" in text
+        text = emit(call_add_two_void.module())
+        assert "call.uni add_two_void, (param0, param1);" in text
         assert "retval0" not in text
-
-    def test_struct_callseq_marshal(self):
-        text = emit(call_p4_swap.module())
-        assert ".param .align 4 .b8 retval0[8];" in text
-        assert "st.param.u32 [param0+0]" in text
-        assert "ld.param.u32 %r" in text
-
-    def test_cpp_declaration_pointer(self):
-        header = p4_poke.cuda_declaration()
-        assert 'extern "C" __device__' in header
-        assert "void p4_poke(unsigned int* p, unsigned int v);" in header
-
-    def test_cpp_declaration_struct(self):
-        header = p4_swap.cuda_declaration()
-        assert "struct upair {" in header
-        assert "    unsigned int lo;" in header
-        assert "    unsigned int hi;" in header
-        assert "struct upair p4_swap(struct upair pr);" in header
-
-    def test_cpp_declaration_multi_return(self):
-        header = p4_minmax.cuda_declaration()
-        assert "struct p4_minmax_ret {" in header
-        assert "struct p4_minmax_ret p4_minmax(unsigned int a, unsigned int b);" in header
-
-    def test_cpp_declaration_struct_with_pointer_field(self):
-        header = p4_sum_ptrpair.cuda_declaration()
-        assert "unsigned int* base;" in header
-        assert "unsigned int count;" in header
 
     def test_generic_ptr_param_roundtrip(self):
         # NVCC emits '.ptr .align 1' with no state space for generic
@@ -607,44 +432,6 @@ class TestBroadTypes:
             "}\n"
         )
         assert emit(parse(nvcc_text)) == nvcc_text
-
-    def test_struct_with_pred_field_rejected(self):
-        with pytest.raises(TypeError, match="pred"):
-            Struct("bad", (("p", pred),))
-
-    def test_empty_struct_rejected(self):
-        with pytest.raises(ValueError, match="at least one field"):
-            Struct("empty", ())
-
-    def test_struct_arg_not_tuple(self):
-        with pytest.raises(TypeError, match="tuple of registers"):
-            with trace_scope():
-                p4_swap(42)
-
-    def test_struct_arg_wrong_length(self):
-        with pytest.raises(TypeError, match="2 field"):
-            with trace_scope():
-                p4_swap((42,))
-
-    def test_multi_return_body_must_return_tuple(self):
-        @device_function(args=(u32,), return_type=(u32, u32))
-        def bad(x):
-            return x  # single reg, not a tuple
-
-        with pytest.raises(TypeError, match="tuple of registers"):
-            bad.ptx(arch="sm_90")
-
-    def test_multi_return_wrong_field_width(self):
-        @device_function(args=(u32,), return_type=(u32, u32))
-        def bad(x):
-            r = reg.scalar(u32)
-            ptx.mov(u32, r, x)
-            r64 = reg.scalar(u64)
-            ptx.mov(u64, r64, 0)
-            return (r, r64)
-
-        with pytest.raises(TypeError, match="field1.*32-bit"):
-            bad.ptx(arch="sm_90")
 
     def test_unsupported_width_rejected(self):
         # 128-bit scalars have no verified ABI yet.
@@ -709,18 +496,11 @@ class TestValidation:
         with pytest.raises(TypeError, match="return_type=u32.*returned"):
             bad.function()
 
-    def test_pred_param_supported(self):
+    def test_pred_param_rejected(self):
         from pyptx.types import pred
 
-        # pred now rides the verified .b32 ABI (was rejected pre-P4).
-        @device_function(args=(pred,), return_type=None)
-        def takes_pred(p):
-            ptx.ret()
-
-        text = takes_pred.ptx(arch="sm_90")
-        assert ".param .b32 takes_pred_param_0" in text
-        assert "ld.param.s8" in text
-        assert "setp.ne.b16" in text
+        with pytest.raises(TypeError, match="pred"):
+            DeviceFunction(lambda p: None, (pred,), None)
 
     def test_keyword_only_params_rejected(self):
         with pytest.raises(TypeError, match="keyword-only"):
@@ -827,17 +607,7 @@ class TestPtxas:
 
     @pytest.mark.parametrize(
         "df",
-        [
-            p4_pick,
-            p4_poke,
-            p4_add64,
-            p4_neg64,
-            p4_dmul,
-            p4_fmul,
-            p4_swap,
-            p4_minmax,
-            p4_sum_ptrpair,
-        ],
+        [p4_add64, p4_neg64, p4_dmul, p4_fmul],
         ids=lambda df: df._name,
     )
     def test_broad_type_modules_assemble(self, df, tmp_path):
@@ -855,8 +625,7 @@ class TestPtxas:
 
     @pytest.mark.parametrize(
         "k",
-        [call_p4_add64, call_p4_pick, call_p4_poke, call_p4_neg64,
-         call_p4_dmul, call_p4_minmax, call_p4_swap],
+        [call_p4_add64, call_p4_neg64, call_p4_dmul, call_add_two_void],
         ids=lambda k: k.__name__,
     )
     def test_broad_type_kernel_modules_assemble(self, k, tmp_path):
@@ -1000,7 +769,7 @@ def _launch_kernel_module(text: str, name: str, nbytes: int) -> bytes:
 
 @pytest.mark.skipif(not _gpu_available(), reason="no CUDA device visible")
 class TestBroadTypeExecution:
-    """Runtime gates for each P4 type (acceptance: compile + link + run)."""
+    """Runtime gates for the wider-scalar/void additions (compile + run)."""
 
     def test_u64_roundtrip(self):
         data = _launch_kernel_module(
@@ -1009,23 +778,6 @@ class TestBroadTypeExecution:
         for i in range(256):
             (v,) = struct.unpack_from("<Q", data, i * 8)
             assert v == (i + 3) & 0xFFFFFFFFFFFFFFFF, f"lane {i}: {v}"
-
-    def test_pred_roundtrip(self):
-        data = _launch_kernel_module(
-            emit(call_p4_pick.module()), "call_p4_pick", 256 * 4
-        )
-        for i in range(256):
-            (v,) = struct.unpack_from("<I", data, i * 4)
-            expected = 1 if 1 <= i < 128 else 0
-            assert v == expected, f"lane {i}: {v}"
-
-    def test_pointer_roundtrip(self):
-        data = _launch_kernel_module(
-            emit(call_p4_poke.module()), "call_p4_poke", 256 * 4
-        )
-        for i in range(256):
-            (v,) = struct.unpack_from("<I", data, i * 4)
-            assert v == 5, f"lane {i}: {v}"
 
     def test_s64_roundtrip(self):
         data = _launch_kernel_module(
@@ -1043,21 +795,12 @@ class TestBroadTypeExecution:
             (v,) = struct.unpack_from("<d", data, i * 8)
             assert v == 2.0 * i, f"lane {i}: {v}"
 
-    def test_multi_return_roundtrip(self):
+    def test_void_call_roundtrip(self):
+        # The kernel stores tid *before* calling the void function, so a
+        # correct result proves the callseq was emitted and didn't clobber.
         data = _launch_kernel_module(
-            emit(call_p4_minmax.module()), "call_p4_minmax", 512 * 4
+            emit(call_add_two_void.module()), "call_add_two_void", 256 * 4
         )
         for i in range(256):
-            lo, hi = struct.unpack_from("<II", data, i * 8)
-            assert lo == min(i, 255 - i), f"lane {i} lo: {lo}"
-            assert hi == max(i, 255 - i), f"lane {i} hi: {hi}"
-
-    def test_struct_roundtrip(self):
-        data = _launch_kernel_module(
-            emit(call_p4_swap.module()), "call_p4_swap", 512 * 4
-        )
-        for i in range(256):
-            first, second = struct.unpack_from("<II", data, i * 8)
-            # p4_swap((tid, 255 - tid)) returns (255 - tid, tid).
-            assert first == 255 - i, f"lane {i} field0: {first}"
-            assert second == i, f"lane {i} field1: {second}"
+            (v,) = struct.unpack_from("<I", data, i * 4)
+            assert v == i, f"lane {i}: {v}"

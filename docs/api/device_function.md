@@ -39,16 +39,9 @@ The emitted PTX conventions match what NVCC produces:
 
 - Device-function parameters are declared as untyped ``.param .bN`` slots;
   the access width in ``ld.param`` / ``st.param`` carries the interpretation.
-- ``bool``/``pred`` crosses ``.param`` as a ``.b32`` slot (``ld.param.s8`` +
-  ``setp`` inbound, ``selp.b32`` + ``st.param.b32`` outbound).
-- Pointers are plain ``.param .b64`` generic addresses (no ``.ptr``
-  qualifier); ``Ptr(u32)`` is ``unsigned int*`` in the C++ header.
-- Structs (:class:`pyptx.types.Struct`) pass by value through a single
-  ``.param .align A .b8 name[size]`` slot, read and written piecewise at
-  C-layout field offsets.
 - The return value goes through a leading ``(.param .bN <fn>_retval0)``
-  group (a ``.b8`` array for structs), written with ``st.param`` before
-  ``ret``; void functions carry no return group.
+  group, written with ``st.param`` before ``ret``; void functions carry no
+  return group.
 - A call site is a ``{ ... }`` block of local ``.param`` declarations with
   ``st.param`` marshalling, ``call.uni (retval0), name, (param0, ...);`` and
   ``ld.param`` for the result. Block-local names may repeat across callseq
@@ -68,7 +61,7 @@ All of the above was verified against NVCC 13.3 on ``sm_120``.
 - Kind: `class`
 
 ```python
-class DeviceFunction(fn: 'Callable', args: 'tuple[PtxType | Ptr | Struct, ...]', return_type: 'PtxType | Ptr | Struct | tuple | None', arch: 'str | None' = None, version: 'tuple[int, int] | None' = None) -> 'None'
+class DeviceFunction(fn: 'Callable', args: 'tuple[PtxType, ...]', return_type: 'PtxType | None', arch: 'str | None' = None, version: 'tuple[int, int] | None' = None) -> 'None'
 ```
 
 A traced PTX device function. Create with :func:`device_function`.
@@ -83,12 +76,6 @@ Trace (once) and return the ``ir.nodes.Function``.
 
 The node has ``is_entry=False`` and external (``.visible``) linkage.
 The frozen result is cached and safe to share across modules.
-
-Parameter binding follows the declared type: scalars and pointers
-bind to a single register, ``pred`` to a predicate register, and
-structs to a tuple of registers (one per field, in field order).
-The body must return a matching shape — a single ``Reg`` or a
-tuple of ``Reg``.
 
 #### `module(*, arch: 'str | None' = None, version: 'tuple[int, int] | None' = None) -> 'Module'`
 
@@ -116,10 +103,6 @@ The declaration binds to the *unmangled* symbol (verified: NVCC keeps
 ``extern "C" __device__`` functions unmangled in SASS while kernels
 are C++-mangled), so it must stay ``extern "C"``.
 
-``Ptr`` parameters map to C++ pointers, ``Struct`` parameters to a
-matching struct definition (emitted above the declaration), and a
-tuple ``return_type`` to an anonymous ``struct <fn>_ret``.
-
 #### `export(*, path: 'str | None' = None, header: 'str | None' = None, arch: 'str | None' = None, version: 'tuple[int, int] | None' = None) -> 'None'`
 
 - Kind: `method`
@@ -131,7 +114,7 @@ Args:
     header: destination for the ``extern "C"`` ``.cuh`` declaration.
     arch: target arch, e.g. ``"sm_120"`` (falls back to the
         decorator's ``arch=``).
-    version: PTX ISA version override.
+    version: PTX ISA version override for external-use export.
 
 <a id="device-function"></a>
 
@@ -140,28 +123,19 @@ Args:
 - Kind: `function`
 
 ```python
-device_function(args: 'tuple[PtxType | Ptr | Struct, ...]', return_type: 'PtxType | Ptr | Struct | tuple | None' = None, *, arch: 'str | None' = None, version: 'tuple[int, int] | None' = None) -> 'Callable[[Callable], DeviceFunction]'
+device_function(args: 'tuple[PtxType, ...]', return_type: 'PtxType | None' = None, *, arch: 'str | None' = None, version: 'tuple[int, int] | None' = None) -> 'Callable[[Callable], DeviceFunction]'
 ```
 
 Decorate a Python function as a reusable PTX device function.
 
 The body is written with the same explicit PTX DSL as kernels
-(``ptx.*``, ``reg.*``). Parameter binding follows the declared type:
-
-- scalars bind to a single register,
-- ``pred`` binds to a predicate register,
-- ``Ptr(T)`` binds to a ``.u64`` register (generic address),
-- ``Struct`` binds to a tuple of registers, one per field.
-
-The body returns a matching shape: a ``Reg``, or a tuple of ``Reg``
-for structs. ``return_type`` may also be a plain tuple of types, which
-becomes an anonymous struct (multiple return values).
+(``ptx.*``, ``reg.*``). Parameters bind to registers loaded from the
+declared scalar ``.param`` slots; the body returns the ``Reg`` holding
+the result (or nothing for ``return_type=None``).
 
 Args:
-    args: one signature type per positional parameter, in order —
-        scalars, ``Ptr``, or ``Struct``.
-    return_type: scalar type, ``Ptr``, ``Struct``, tuple of types
-        (multi-value return), or None for void.
+    args: one scalar PtxType per positional parameter, in order.
+    return_type: scalar PtxType of the return value, or None for void.
     arch: optional default target for external-use export (e.g. "sm_120").
     version: optional PTX ISA version override for external-use export.
 

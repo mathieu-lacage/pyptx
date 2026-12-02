@@ -71,9 +71,6 @@ _TYPE = ModifierGroup("type", _ALL_TYPES, required=True)
 _INT_TYPE = ModifierGroup("type", _INT_TYPES, required=True)
 _FLOAT_TYPE = ModifierGroup("type", _FLOAT_TYPES, required=True)
 _BIT_TYPE = ModifierGroup("type", _BIT_TYPES, required=True)
-# and/or/xor/not also accept .pred (PTX ISA logic on predicates; NVCC emits
-# `and.pred` in bool-return device functions).
-_LOGIC_TYPE = ModifierGroup("type", (".pred",) + _BIT_TYPES, required=True)
 
 _SCOPE = ModifierGroup("scope", (".cta", ".gpu", ".sys"))
 _SPACE = ModifierGroup(
@@ -258,35 +255,35 @@ _register(
 _register(
     InstructionSpec(
         opcode="and",
-        modifier_groups=(_LOGIC_TYPE,),
+        modifier_groups=(_BIT_TYPE,),
         operand_pattern="d, a, b",
         min_operands=3,
         max_operands=3,
-        description="Bitwise AND (or predicate AND with .pred)",
+        description="Bitwise AND",
     ),
     InstructionSpec(
         opcode="or",
-        modifier_groups=(_LOGIC_TYPE,),
+        modifier_groups=(_BIT_TYPE,),
         operand_pattern="d, a, b",
         min_operands=3,
         max_operands=3,
-        description="Bitwise OR (or predicate OR with .pred)",
+        description="Bitwise OR",
     ),
     InstructionSpec(
         opcode="xor",
-        modifier_groups=(_LOGIC_TYPE,),
+        modifier_groups=(_BIT_TYPE,),
         operand_pattern="d, a, b",
         min_operands=3,
         max_operands=3,
-        description="Bitwise XOR (or predicate XOR with .pred)",
+        description="Bitwise XOR",
     ),
     InstructionSpec(
         opcode="not",
-        modifier_groups=(_LOGIC_TYPE,),
+        modifier_groups=(_BIT_TYPE,),
         operand_pattern="d, a",
         min_operands=2,
         max_operands=2,
-        description="Bitwise NOT (or predicate NOT with .pred)",
+        description="Bitwise NOT",
     ),
     InstructionSpec(
         opcode="shl",
