@@ -11,15 +11,16 @@ toolchain / device is unavailable.
 """
 
 import ctypes
+import re
 import shutil
 
 import pytest
 
 from pyptx import device_function, kernel, ptx, reg
 from pyptx._trace import trace_scope
-from pyptx.device_function import DeviceFunction
+from pyptx.device_function import DeviceFunction, _ordered_with_deps
 from pyptx.emitter import emit
-from pyptx.ir.nodes import Function, Instruction
+from pyptx.ir.nodes import Block, Function, Instruction
 from pyptx.ir.types import LinkingDirective
 from pyptx.parser import parse
 from pyptx.types import f32, u32, u64
@@ -181,6 +182,96 @@ class TestCallSite:
 
 
 # ---------------------------------------------------------------------------
+# Device -> device calls (transitive module assembly)
+# ---------------------------------------------------------------------------
+
+
+@device_function(args=(u32,), return_type=u32)
+def d2d_inner(x):
+    r = reg.scalar(u32)
+    ptx.add(u32, r, x, 1)
+    return r
+
+
+@device_function(args=(u32,), return_type=u32)
+def d2d_outer(x):
+    y = d2d_inner(x)
+    r = reg.scalar(u32)
+    ptx.add(u32, r, y, 2)
+    return r
+
+
+@kernel(
+    raw_params=(("u64.ptr.global.palign1", "out"),),
+    block=(256, 1, 1),
+    arch="sm_90",
+)
+def call_d2d_outer(out):
+    rd = reg.scalar(u64)
+    ptx.inst.ld.param.u64(rd, ptx.addr("out"))
+    g = reg.scalar(u64)
+    ptx.inst.cvta.to.global_.u64(g, rd)
+    tid = reg.from_(ptx.special.tid.x(), u32)
+    y = d2d_outer(tid)
+    off = reg.scalar(u64)
+    ptx.inst.mul.wide.u32(off, tid, 4)
+    addr = reg.scalar(u64)
+    ptx.add(u64, addr, g, off)
+    ptx.inst.st.global_.u32(ptx.addr(addr), y)
+    ptx.ret()
+
+
+class TestDeviceToDevice:
+    def test_external_module_contains_callee_first(self):
+        text = d2d_outer.ptx(arch="sm_90")
+        # inner's .func is defined before outer's; outer's body callseq
+        # references inner by name.
+        assert text.index("d2d_inner(") < text.index("d2d_outer(")
+        callseq = (
+            "\t{\n"
+            "\t\t.param .b32 param0;\n"
+            "\t\tst.param.u32 [param0], %r0;\n"
+            "\t\t.param .b32 retval0;\n"
+            "\t\tcall.uni (retval0), d2d_inner, (param0);\n"
+            "\t\tld.param.u32 %r1, [retval0];\n"
+            "\t}\n"
+        )
+        assert callseq in text
+
+    def test_kernel_module_is_transitive_and_ordered(self):
+        text = emit(call_d2d_outer.module())
+        order = re.findall(r"\.visible \.(func|entry)(?: \([^)]*\))? (\w+)\(", text)
+        assert order == [
+            ("func", "d2d_inner"),
+            ("func", "d2d_outer"),
+            ("entry", "call_d2d_outer"),
+        ]
+
+    def test_shared_callee_dedup_and_order(self):
+        # Direct list [outer, inner]: outer is traced first (populating its
+        # dep on inner), inner must be emitted once, before outer.
+        ordered = _ordered_with_deps((d2d_outer, d2d_inner))
+        assert ordered == [d2d_inner, d2d_outer]
+
+    def test_cached_definition_stable(self):
+        assert d2d_outer.function() is d2d_outer.function()
+        assert d2d_inner.function() is d2d_inner.function()
+
+    def test_module_roundtrip(self):
+        text = d2d_outer.ptx(arch="sm_90")
+        assert emit(parse(text)) == text
+
+    def test_kernel_module_roundtrip(self):
+        text = emit(call_d2d_outer.module())
+        assert emit(parse(text)) == text
+
+    def test_bad_call_args_still_rejected(self):
+        with pytest.raises(TypeError, match="must.*be a register"):
+            with trace_scope():
+                d2d_outer(42)
+
+
+# ---------------------------------------------------------------------------
 # Validation
 # ---------------------------------------------------------------------------
 
@@ -248,7 +339,7 @@ class TestValidation:
             def bad(x, *, flag=1):
                 ptx.ret()
 
-    def test_device_to_device_call_rejected(self):
+    def test_device_to_device_call(self):
         @device_function(args=(u32,), return_type=u32)
         def inner_fn(x):
             r = reg.scalar(u32)
@@ -259,8 +350,10 @@ class TestValidation:
         def outer_fn(x):
             return inner_fn(x)
 
-        with pytest.raises(NotImplementedError, match="another device function"):
-            outer_fn.function()
+        func = outer_fn.function()
+        opcodes = [s.opcode for s in func.body if isinstance(s, Instruction)]
+        assert opcodes == ["ld", "st", "ret"]  # callseq is a Block, not an Instruction
+        assert any(isinstance(s, Block) for s in func.body)
 
 
 # ---------------------------------------------------------------------------
@@ -330,6 +423,19 @@ class TestPtxas:
         )
         assert result.returncode == 0, result.stderr
 
+    def test_device_to_device_module_assembles(self, tmp_path):
+        import subprocess
+
+        path = tmp_path / "d2d.ptx"
+        d2d_outer.export(path=str(path), arch="sm_90")
+        out = tmp_path / "d2d.cubin"
+        result = subprocess.run(
+            [_ptxas, "-arch=sm_90", "-o", str(out), str(path)],
+            capture_output=True,
+            text=True,
+        )
+        assert result.returncode == 0, result.stderr
+
 
 def _gpu_available() -> bool:
     """True when a CUDA driver context can be created (no third-party deps)."""
@@ -389,4 +495,39 @@ class TestDriverExecution:
         assert libcuda.cuMemcpyDtoH_v2(ctypes.byref(hmem), dmem, N * 4) == 0
 
         mismatches = [i for i in range(N) if hmem[i] != (i + 2) & 0xFFFFFFFF]
+        assert not mismatches, f"mismatched lanes: {mismatches[:5]}"
+
+    def test_kernel_calling_device_function_chain(self):
+        """Kernel -> outer -> inner: transitive internal calls on real HW."""
+        libcuda = ctypes.CDLL("libcuda.so.1")
+        assert libcuda.cuInit(0) == 0
+        dev = ctypes.c_int()
+        assert libcuda.cuDeviceGet(ctypes.byref(dev), 0) == 0
+        ctx = ctypes.c_void_p()
+        assert libcuda.cuDevicePrimaryCtxRetain(ctypes.byref(ctx), dev) == 0
+        assert libcuda.cuCtxSetCurrent(ctx) == 0
+
+        text = emit(call_d2d_outer.module())
+        mod = ctypes.c_void_p()
+        assert libcuda.cuModuleLoadData(ctypes.byref(mod), text.encode()) == 0, (
+            "driver JIT rejected the module"
+        )
+        fn = ctypes.c_void_p()
+        assert libcuda.cuModuleGetFunction(ctypes.byref(fn), mod, b"call_d2d_outer") == 0
+
+        N = 256
+        hmem = (ctypes.c_uint * N)()
+        dmem = ctypes.c_void_p()
+        assert libcuda.cuMemAlloc_v2(ctypes.byref(dmem), N * 4) == 0
+
+        argptr = ctypes.c_void_p(dmem.value or 0)
+        args = (ctypes.c_void_p * 1)(ctypes.cast(ctypes.byref(argptr), ctypes.c_void_p))
+        assert libcuda.cuLaunchKernel(
+            fn, 1, 1, 1, 256, 1, 1, 0, None, args, None
+        ) == 0
+        assert libcuda.cuCtxSynchronize() == 0
+        assert libcuda.cuMemcpyDtoH_v2(ctypes.byref(hmem), dmem, N * 4) == 0
+
+        # inner adds 1, outer adds 2: out[i] = i + 3.
+        mismatches = [i for i in range(N) if hmem[i] != (i + 3) & 0xFFFFFFFF]
         assert not mismatches, f"mismatched lanes: {mismatches[:5]}"

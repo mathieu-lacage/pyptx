@@ -48,7 +48,7 @@ from __future__ import annotations
 import functools
 import inspect
 import os
-from typing import Any, Callable
+from typing import Any, Callable, Iterable
 
 from pyptx._trace import get_ctx, trace_scope
 from pyptx.ir.nodes import (
@@ -161,6 +161,9 @@ class DeviceFunction:
                 )
 
         self._cached: Function | None = None
+        # Direct callees recorded while this function's body is traced
+        # (populated by __call__ via ctx.tracing_device_function).
+        self._deps: list[DeviceFunction] = []
         functools.update_wrapper(self, fn)
 
     def __repr__(self) -> str:
@@ -171,21 +174,18 @@ class DeviceFunction:
     # -- Internal calls: call-site emission ---------------------------------
 
     def __call__(self, *args: Any) -> Reg | None:
-        """Call this device function inside a ``@kernel`` trace.
+        """Call this device function from a ``@kernel`` body or from another
+        device function's body.
 
         Emits a callseq block and returns the result register (``None`` for
         void functions). Arguments must be ``Reg`` objects whose widths match
-        the declared parameter types.
+        the declared parameter types. The callee's ``.func`` definition is
+        appended to the enclosing module automatically.
         """
         from pyptx.reg import scalar as reg_scalar
 
         ctx = get_ctx()
         kind = getattr(ctx, "trace_kind", "kernel")
-        if kind == "device_function":
-            raise NotImplementedError(
-                f"pyptx: calling device function {self._name!r} from another "
-                f"device function is not supported yet"
-            )
 
         if len(args) != len(self._args):
             raise TypeError(
@@ -193,13 +193,26 @@ class DeviceFunction:
                 f"argument(s), got {len(args)}"
             )
 
-        # Record usage so Kernel._trace appends the .func to the module.
-        recorded = getattr(ctx, "device_functions", None)
-        if recorded is None:
-            recorded = []
-            ctx.device_functions = recorded  # type: ignore[attr-defined]
-        if self not in recorded:
-            recorded.append(self)
+        # Record usage so the enclosing module ships this definition:
+        # kernels collect into ctx.device_functions; a device-function body
+        # records the dependency on the function being traced (transitive
+        # callees are resolved at module-assembly time).
+        if kind == "device_function":
+            caller = getattr(ctx, "tracing_device_function", None)
+            if caller is None:
+                raise RuntimeError(
+                    f"pyptx: device function {self._name!r} called while "
+                    f"tracing a device function, but no caller is active"
+                )
+            if self not in caller._deps:
+                caller._deps.append(self)
+        else:
+            recorded = getattr(ctx, "device_functions", None)
+            if recorded is None:
+                recorded = []
+                ctx.device_functions = recorded  # type: ignore[attr-defined]
+            if self not in recorded:
+                recorded.append(self)
 
         inner = FormattingInfo(indent="\t\t")
         statements: list[Statement] = []
@@ -281,6 +294,9 @@ class DeviceFunction:
 
         with trace_scope() as ctx:
             ctx.trace_kind = "device_function"  # type: ignore[attr-defined]
+            # Callees record their dependency on this function via __call__.
+            ctx.tracing_device_function = self  # type: ignore[attr-defined]
+            self._deps = []
 
             params: list[Param] = []
             bound: list[Reg] = []
@@ -350,7 +366,12 @@ class DeviceFunction:
         arch: str | None = None,
         version: tuple[int, int] | None = None,
     ) -> Module:
-        """Build a standalone PTX module containing this device function."""
+        """Build a standalone PTX module containing this device function.
+
+        Any device functions this one calls are included, each defined
+        before its caller; the exported ``extern "C"`` header still only
+        declares this function.
+        """
         from pyptx.kernel import _default_version_for_arch
 
         arch = arch or self._arch
@@ -364,7 +385,9 @@ class DeviceFunction:
             version=Version(ver[0], ver[1]),
             target=Target((arch,)),
             address_size=AddressSize(64),
-            directives=(self.function(),),
+            directives=tuple(
+                df.function() for df in _ordered_with_deps((self,))
+            ),
         )
 
     def ptx(
@@ -434,6 +457,33 @@ class DeviceFunction:
             _ensure_parent_dir(header)
             with open(header, "w") as f:
                 f.write(self.cuda_declaration())
+
+
+def _ordered_with_deps(
+    direct: Iterable[DeviceFunction],
+) -> list[DeviceFunction]:
+    """Return ``direct`` plus their transitive callees, callees first.
+
+    Traces each function on the way (idempotent — ``function()`` caches),
+    which is what populates ``_deps``; dependencies discovered mid-trace
+    are included. Used for module assembly so the emitted module defines
+    every callee's ``.func`` before its caller.
+    """
+    ordered: list[DeviceFunction] = []
+    seen: set[DeviceFunction] = set()
+
+    def visit(df: DeviceFunction) -> None:
+        if df in seen:
+            return
+        seen.add(df)
+        df.function()
+        for dep in df._deps:
+            visit(dep)
+        ordered.append(df)
+
+    for df in direct:
+        visit(df)
+    return ordered
 
 
 def _ensure_parent_dir(path: str) -> None:

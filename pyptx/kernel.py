@@ -783,9 +783,13 @@ class Kernel:
                 alignment=128,
                 linking=LD.EXTERN,
             ))
-        # Device functions called by this kernel: .entry stays last so the
-        # module reads .func definitions first, then the entry point.
-        for df in device_functions:
+        # Device functions called by this kernel, plus their transitive
+        # callees (each callee defined before its caller): .entry stays
+        # last so the module reads .func definitions first, then the
+        # entry point.
+        from pyptx.device_function import _ordered_with_deps
+
+        for df in _ordered_with_deps(device_functions):
             module_directives.append(df.function())
         module_directives.append(func)
 

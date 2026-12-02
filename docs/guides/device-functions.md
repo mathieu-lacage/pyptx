@@ -115,6 +115,25 @@ What to notice:
   through the existing driver-JIT path (`cuModuleLoadData`) — no NVCC, no
   extra build steps, no host code changes.
 
+### From Another Device Function
+
+Device functions compose: a body can call other device functions. The
+call is the same callseq block, and every transitive callee is appended
+to the module automatically — callees are defined before callers.
+
+```python
+@device_function(args=(u32,), return_type=u32)
+def add_two(x):
+    y = add_one(x)      # same machinery, one level deeper
+    r = reg.scalar(u32)
+    ptx.add(u32, r, y, 1)
+    return r
+```
+
+When `add_two` is exported, `add_one` ships inside the module too — but
+the `extern "C"` header only declares what you export, so helpers stay
+internal to the module unless you export them as well.
+
 ## External Calls: From CUDA C++
 
 Export the function as a standalone PTX module plus a matching C++
@@ -234,11 +253,6 @@ Three NVCC behaviors surprise people; none of them affect internal calls.
 
 The scalar path is proven end-to-end; the following are not supported yet:
 
-- **A device function calling another device function.** Not an ABI
-  restriction — the call-site machinery supports it — but the tracing API
-  does not thread one device function's trace into another's yet, so it is
-  rejected explicitly rather than mis-traced. This is the next addition
-  planned.
 - **`pred` parameters or returns; pointer, aggregate, or 128-bit
   parameters.** The verified callseq ABI covers plain `.bN` scalars. Each
   of these needs its own param-ABI variant — predicates cannot cross the

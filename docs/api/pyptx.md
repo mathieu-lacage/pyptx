@@ -141,6 +141,10 @@ The frozen result is cached and safe to share across modules.
 
 Build a standalone PTX module containing this device function.
 
+Any device functions this one calls are included, each defined
+before its caller; the exported ``extern "C"`` header still only
+declares this function.
+
 #### `ptx(*, arch: 'str | None' = None, version: 'tuple[int, int] | None' = None) -> 'str'`
 
 - Kind: `method`
@@ -608,7 +612,7 @@ Raises:
 
 - Kind: `attribute`
 
-- Value: `<built-in method cache_info of functools._lru_cache_wrapper object at 0x7ff87abcd380>`
+- Value: `<built-in method cache_info of functools._lru_cache_wrapper object at 0x7f901a3e1590>`
 
 Report cache statistics
 
@@ -616,6 +620,6 @@ Report cache statistics
 
 - Kind: `attribute`
 
-- Value: `<built-in method cache_clear of functools._lru_cache_wrapper object at 0x7ff87abcd380>`
+- Value: `<built-in method cache_clear of functools._lru_cache_wrapper object at 0x7f901a3e1590>`
 
 Clear the cache and cache statistics

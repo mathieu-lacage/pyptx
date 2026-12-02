@@ -80,6 +80,10 @@ The frozen result is cached and safe to share across modules.
 
 Build a standalone PTX module containing this device function.
 
+Any device functions this one calls are included, each defined
+before its caller; the exported ``extern "C"`` header still only
+declares this function.
+
 #### `ptx(*, arch: 'str | None' = None, version: 'tuple[int, int] | None' = None) -> 'str'`
 
 - Kind: `method`
