@@ -4,12 +4,16 @@ Run ``python examples/device_functions/add_one.py`` — no GPU and no CUDA
 toolchain required. The example:
 
 1. traces a ``@device_function`` and a ``@kernel`` that calls it, then
-   prints the single-module PTX (internal: the ``call.uni`` call site and
-   the ``.func`` ship in one module, driver-JIT'd at launch with no
-   toolchain);
+   prints both PTX modules: the kernel module declares the callee
+   ``.extern .func`` (a call is a reference — definitions are never
+   embedded) and the definition module carries the ``.func`` itself. At
+   runtime the two are JIT-linked with ``pyptx.linker.link`` and loaded
+   with ``cuModuleLoadData`` as usual;
 2. exports the device function as ``add_one.ptx`` + ``add_one.cuh`` and
-   writes a matching ``caller.cu`` plus the exact NVCC commands
-   (external: separate compilation + device linking).
+   writes a matching ``caller.cu`` plus the exact NVCC commands (external:
+   separate compilation + device linking) — the same ``.ptx``/``.cuh``
+   pair also serves as a link-time definition for pyptx kernels, compiled
+   to a cubin with ``nvcc -rdc=true -cubin``.
 
 The exported artifacts land in ``examples/device_functions/build/`` and are
 ready to build and run on any machine with an NVCC and a GPU:
@@ -40,7 +44,7 @@ def add_one(x):
 
 @kernel(raw_params=(("u64.ptr.global.palign1", "out"),), block=(256, 1, 1), arch="sm_90")
 def call_add_one(out):
-    """out[tid] = add_one(tid) — internal call: the device function ships in-module."""
+    """out[tid] = add_one(tid) — the call is a reference; link the definition."""
     rd = reg.scalar(u64)
     ptx.inst.ld.param.u64(rd, ptx.addr("out"))
     g = reg.scalar(u64)
@@ -92,9 +96,19 @@ int main()
 
 
 def main() -> None:
-    # -- Internal: one module, kernel + device function ---------------------
-    print("=== Internal: kernel module (call.uni + .func in one .ptx) ===")
+    # -- The reference (kernel module) and the definition -------------------
+    print("=== Kernel module: .extern declaration + .entry, no definition ===")
     print(call_add_one.ptx())
+    print("=== Definition module: the .func itself ===")
+    print(add_one.ptx(arch="sm_120"))
+
+    print(
+        "Link caller + definition and launch (driver JIT):\n"
+        "\n"
+        "    from pyptx.linker import link\n"
+        "    cubin = link([call_add_one.ptx(), add_one.ptx(arch='sm_120')])\n"
+        "    # cuModuleLoadData(cubin) as usual\n"
+    )
 
     # -- External: export PTX + extern "C" header + a ready-to-build caller --
     print("=== External: export for NVCC device linking ===")
@@ -113,7 +127,10 @@ def main() -> None:
         "  nvcc -arch=sm_120 --device-c add_one.ptx -o add_one.o\n"
         "  nvcc -arch=sm_120 -dc caller.cu -o caller.o\n"
         "  nvcc -arch=sm_120 caller.o add_one.o -o app\n"
-        "  ./app"
+        "  ./app\n"
+        "\nOr compile the definition from the header for pyptx-side linking:\n"
+        "  nvcc -arch=sm_120 -rdc=true -cubin def.cu -o def.cubin\n"
+        "  # then: link([kernel_ptx, open('def.cubin', 'rb').read()])"
     )
 
 

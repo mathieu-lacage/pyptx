@@ -38,10 +38,13 @@ exactly once — there are no template parameters to specialize on.
 Narrower scalars (`u8`, `s16`, `f16`, `bf16`, ...) and `pred` are
 rejected at decoration time.
 
-## Internal Calls: From a Kernel
+## Calls From a Kernel
 
 Calling a device function inside a `@kernel` body emits an ABI-conformant
-PTX call and ships the function definition in the same module:
+PTX call. The definition is **not** embedded: the kernel's module declares
+the callee `.extern .func` and you provide the definition at link time —
+either another pyptx module (JIT-linked with `pyptx.linker`) or a cubin
+compiled from CUDA C++.
 
 ```python
 from pyptx import kernel, reg, ptx
@@ -73,20 +76,14 @@ Inspect it:
 print(call_add_one.ptx())
 ```
 
-The module now carries both the function and its caller:
+The module declares the reference and the entry — nothing else:
 
 ```ptx
-.visible .func (.param .b32 add_one_retval0) add_one(
+.extern .func (.param .b32 func_retval0) add_one
+(
 	.param .b32 add_one_param_0
 )
-{
-	.reg .u32 %r0;
-	.reg .u32 %r1;
-	ld.param.u32 %r0, [add_one_param_0];
-	add.u32 %r1, %r0, 1;
-	st.param.u32 [add_one_retval0], %r1;
-	ret;
-}
+;
 
 .visible .entry call_add_one(
 	.param .u64 .ptr .global .align 1 out
@@ -111,17 +108,53 @@ What to notice:
   block-local `.param` declarations with `st.param`, the call is
   `call.uni (retval0), name, (param0, ...);` — return parameters come
   *before* the function name — and the result is `ld.param`-ed back.
-- Block-local names like `param0` may repeat across callseq blocks; that is
+  Block-local names like `param0` may repeat across callseq blocks; that is
   how NVCC emits calls too.
-- Nothing changes at runtime. The module is a normal `.ptx` and goes
-  through the existing driver-JIT path (`cuModuleLoadData`) — no NVCC, no
-  extra build steps, no host code changes.
+- The callee appears as an `.extern .func` declaration — NVCC's
+  separate-compilation spelling. ptxas rejects a call without such a
+  prototype ("requires call prototype"), so every referenced function gets
+  one, once per module.
+- Because the module carries references only, it is **not loadable
+  standalone**: `cuModuleLoadData` fails on unresolved symbols until the
+  definitions are linked in.
+
+### Providing the Definition at Link Time
+
+**From pyptx.** Export each device function to its own module
+(`add_one.ptx()`), then JIT-link caller and definitions with
+`pyptx.linker.link()`; the returned cubin goes to `cuModuleLoadData` as
+usual:
+
+```python
+from pyptx.linker import link
+
+cubin = link([
+    call_add_one.ptx(),
+    add_one.ptx(arch="sm_120"),
+])
+```
+
+**From CUDA C++.** Write the definition against the generated header and
+compile it to a cubin; the bytes link the same way:
+
+```bash
+nvcc -arch=sm_120 -rdc=true -cubin def.cu -o def.cubin
+```
+
+```python
+cubin = link([call_add_one.ptx(), open("def.cubin", "rb").read()])
+```
+
+The two sources mix freely — a kernel can reference one device function
+exported from pyptx and another written in CUDA C++.
 
 ### From Another Device Function
 
 Device functions compose: a body can call other device functions. The
-call is the same callseq block, and every transitive callee is appended
-to the module automatically — callees are defined before callers.
+call is the same callseq block, and the callee is declared `.extern` in
+the exported module — never embedded. Every device function is its own
+module: `add_two.ptx()` declares `add_one` and defines `add_two`, so
+link every definition module you use:
 
 ```python
 @device_function(args=(u32,), return_type=u32)
@@ -132,9 +165,16 @@ def add_two(x):
     return r
 ```
 
-When `add_two` is exported, `add_one` ships inside the module too — but
-the `extern "C"` header only declares what you export, so helpers stay
-internal to the module unless you export them as well.
+```python
+cubin = link([
+    call_add_two.ptx(),
+    add_two.ptx(arch=arch),
+    add_one.ptx(arch=arch),   # add_two's own reference
+])
+```
+
+The `extern "C"` header declares only the function you exported; helpers
+stay private unless you export (and link) them too.
 
 ## External Calls: From CUDA C++
 
@@ -225,6 +265,7 @@ The generated PTX matches what NVCC itself emits (verified against CUDA
 | Parameter slots | untyped `.param .bN` — the `ld.param`/`st.param` access width carries the type |
 | Return value | leading `(.param .bN <fn>_retval0)` group, written with `st.param` before `ret`; void functions carry none |
 | Call site | `call.uni (ret), name, (args);` inside a `{ // callseq }` block (no `(ret)` group for void) |
+| References | `.extern .func` declarations (NVCC rdc spelling, `;` after the parameter list, retval slot named `func_retval0`); a call requires a prototype in its module |
 | Symbol naming | `extern "C"` device functions are unmangled |
 
 You rarely need to think about these — they are listed because generated
@@ -232,7 +273,7 @@ PTX is meant to be read.
 
 ## Toolchain Notes (External Calls)
 
-Three NVCC behaviors surprise people; none of them affect internal calls.
+Three NVCC behaviors surprise people.
 
 - **Unreferenced functions are stripped.** `nvcc -ptx` on a `.cu` file drops
   a device function that no kernel in that file calls, unless you compile
@@ -266,6 +307,10 @@ Not supported:
 - **Returning from Python control flow** — a device-function body has a
   single exit: return once at the end. Write explicit control flow with
   `ptx` primitives (labels and `bra`) inside the body instead.
+- **jax/torch launch paths** — kernels that reference device functions
+  must be linked before loading (`pyptx.linker` or `nvcc -dlink`); the
+  higher-level launchers compile whole-program shims and cannot link yet.
+  Kernels that don't call device functions are unaffected.
 
 ## Reference
 

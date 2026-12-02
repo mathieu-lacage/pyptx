@@ -6,23 +6,26 @@ Covers the feature layer by layer:
 - internal calls: intra-module call-site emission inside @kernel modules
 - external use: standalone PTX export + extern "C" header generation
 
-GPU tests (ptxas assembly, driver-JIT launch) skip automatically when the
-toolchain / device is unavailable.
+GPU tests (relocatable-compile gates, JIT linking and driver launch) skip
+automatically when the toolchain / device is unavailable.
 """
 
 import ctypes
 import re
 import shutil
 import struct
+import subprocess
+from pathlib import Path
 
 import pytest
 
 from pyptx import device_function, kernel, ptx, reg
 from pyptx._trace import trace_scope
-from pyptx.device_function import DeviceFunction, _ordered_with_deps
+from pyptx.device_function import DeviceFunction
 from pyptx.emitter import emit
 from pyptx.ir.nodes import Block, Function, Instruction
 from pyptx.ir.types import LinkingDirective
+from pyptx.linker import link
 from pyptx.parser import parse
 from pyptx.types import PtxType, bf16, f16, f32, f64, s16, s64, u32, u64, u8
 
@@ -131,13 +134,46 @@ def call_add_one(out):
 
 
 class TestCallSite:
-    def test_module_contains_func_and_entry(self):
+    def test_module_declares_not_defines(self):
         mod = call_add_one.module()
         funcs = [d for d in mod.directives if isinstance(d, Function)]
         assert len(funcs) == 2
-        # .func definitions come first, .entry last.
-        assert funcs[0].name == "add_one" and not funcs[0].is_entry
+        # The callee is an .extern declaration (no body), .entry last.
+        assert funcs[0].name == "add_one"
+        assert funcs[0].linking is LinkingDirective.EXTERN
+        assert funcs[0].body == ()
         assert funcs[1].name == "call_add_one" and funcs[1].is_entry
+
+    def test_extern_decl_golden(self):
+        # NVCC rdc spelling: retval slot is literally func_retval0, the
+        # directive ends with ';' on its own line.
+        text = emit(call_add_one.module())
+        assert (
+            ".extern .func (.param .b32 func_retval0) add_one\n"
+            "(\n"
+            "\t.param .b32 add_one_param_0\n"
+            ")\n"
+            ";"
+        ) in text
+        assert ".visible .func" not in text
+
+    def test_extern_decl_no_args_golden(self):
+        # NVCC ground truth for a void no-arg callee: '.extern .func noop'
+        # header, bare '()' parameter list, ';' (nvcc -rdc=true -ptx of
+        # `extern "C" __device__ void noop();` + call).
+        @device_function(args=(), return_type=None)
+        def noop():
+            ptx.ret()
+
+        @kernel(raw_params=(("u64.ptr.global.palign1", "out"),), block=(64, 1, 1), arch="sm_90")
+        def call_noop(out):
+            noop()
+            ptx.ret()
+
+        text = emit(call_noop.module())
+        assert ".extern .func noop\n()\n;" in text
+        # Roundtrip: the declaration survives parse -> emit unchanged.
+        assert ".extern .func noop\n()\n;" in emit(parse(text))
 
     def test_callseq_golden(self):
         text = emit(call_add_one.module())
@@ -179,11 +215,14 @@ class TestCallSite:
         mod = another.module()
         funcs = [d for d in mod.directives if isinstance(d, Function)]
         assert len(funcs) == 2
-        assert funcs[0] is func_before
+        assert add_one.function() is func_before
+        # The reference is recorded once per module; the traced .func node
+        # itself is untouched by later kernels.
+        assert funcs[0].linking is LinkingDirective.EXTERN
 
 
 # ---------------------------------------------------------------------------
-# Device -> device calls (transitive module assembly)
+# Device -> device calls (references, link-time binding)
 # ---------------------------------------------------------------------------
 
 
@@ -223,11 +262,20 @@ def call_d2d_outer(out):
 
 
 class TestDeviceToDevice:
-    def test_external_module_contains_callee_first(self):
+    def test_callee_declared_extern(self):
         text = d2d_outer.ptx(arch="sm_90")
-        # inner's .func is defined before outer's; outer's body callseq
-        # references inner by name.
-        assert text.index("d2d_inner(") < text.index("d2d_outer(")
+        # inner is declared .extern (NVCC rdc spelling), not defined; the
+        # callseq references it by name.
+        assert (
+            ".extern .func (.param .b32 func_retval0) d2d_inner\n"
+            "(\n"
+            "\t.param .b32 d2d_inner_param_0\n"
+            ")\n"
+            ";"
+        ) in text
+        assert ".visible .func" in text  # outer's own definition only
+        assert ".visible .func d2d_inner" not in text
+        assert text.index("d2d_inner") < text.index("d2d_outer")
         callseq = (
             "\t{\n"
             "\t\t.param .b32 param0;\n"
@@ -239,20 +287,13 @@ class TestDeviceToDevice:
         )
         assert callseq in text
 
-    def test_kernel_module_is_transitive_and_ordered(self):
+    def test_kernel_module_declares_not_defines(self):
         text = emit(call_d2d_outer.module())
-        order = re.findall(r"\.visible \.(func|entry)(?: \([^)]*\))? (\w+)\(", text)
-        assert order == [
-            ("func", "d2d_inner"),
-            ("func", "d2d_outer"),
-            ("entry", "call_d2d_outer"),
-        ]
-
-    def test_shared_callee_dedup_and_order(self):
-        # Direct list [outer, inner]: outer is traced first (populating its
-        # dep on inner), inner must be emitted once, before outer.
-        ordered = _ordered_with_deps((d2d_outer, d2d_inner))
-        assert ordered == [d2d_inner, d2d_outer]
+        # The kernel only references d2d_outer -> one declaration, no
+        # definitions anywhere in the module.
+        decls = re.findall(r"\.extern \.func (?:\([^)]*\) )?(\w+)", text)
+        assert decls == ["d2d_outer"]
+        assert ".visible .func" not in text
 
     def test_cached_definition_stable(self):
         assert d2d_outer.function() is d2d_outer.function()
@@ -591,6 +632,20 @@ class TestExport:
 # ---------------------------------------------------------------------------
 
 _ptxas = shutil.which("ptxas")
+_nvcc = shutil.which("nvcc")
+
+
+def _device_compile(ptx_text: str, out, arch: str = "sm_90"):
+    """Relocatable compile via ``nvcc --device-c`` — the correct assemble
+    gate for modules whose device-function calls are external references
+    (whole-program ptxas rejects unresolved symbols by design)."""
+    src = Path(str(out)).with_suffix(".ptx")
+    src.write_text(ptx_text)
+    return subprocess.run(
+        [_nvcc, f"-arch={arch}", "--device-c", "-o", str(out), str(src)],
+        capture_output=True,
+        text=True,
+    )
 
 
 @pytest.mark.skipif(_ptxas is None, reason="ptxas not in PATH")
@@ -608,30 +663,19 @@ class TestPtxas:
         )
         assert result.returncode == 0, result.stderr
 
-    def test_kernel_module_with_calls_assembles(self, tmp_path):
-        import subprocess
-
-        text = emit(call_add_one.module())
-        path = tmp_path / "k.ptx"
-        path.write_text(text)
-        out = tmp_path / "k.cubin"
-        result = subprocess.run(
-            [_ptxas, "-arch=sm_90", "-o", str(out), str(path)],
-            capture_output=True,
-            text=True,
-        )
+    @pytest.mark.skipif(_nvcc is None, reason="nvcc not in PATH")
+    def test_kernel_module_with_calls_reloc_compiles(self, tmp_path):
+        # The kernel module only *references* add_one (extern decl), so
+        # whole-program ptxas cannot resolve it; relocatable compilation
+        # is the assemble gate (matches the nvcc -dc flow).
+        result = _device_compile(emit(call_add_one.module()), tmp_path / "k.o")
         assert result.returncode == 0, result.stderr
 
-    def test_device_to_device_module_assembles(self, tmp_path):
-        import subprocess
-
-        path = tmp_path / "d2d.ptx"
-        d2d_outer.export(path=str(path), arch="sm_90")
-        out = tmp_path / "d2d.cubin"
-        result = subprocess.run(
-            [_ptxas, "-arch=sm_90", "-o", str(out), str(path)],
-            capture_output=True,
-            text=True,
+    @pytest.mark.skipif(_nvcc is None, reason="nvcc not in PATH")
+    def test_device_to_device_module_reloc_compiles(self, tmp_path):
+        # d2d_outer's module declares d2d_inner extern: relocatable gate.
+        result = _device_compile(
+            d2d_outer.ptx(arch="sm_90"), tmp_path / "d2d.o"
         )
         assert result.returncode == 0, result.stderr
 
@@ -659,16 +703,10 @@ class TestPtxas:
          call_add_two_void],
         ids=lambda k: k.__name__,
     )
-    def test_broad_type_kernel_modules_assemble(self, k, tmp_path):
-        import subprocess
-
-        path = tmp_path / f"{k.__name__}.ptx"
-        path.write_text(emit(k.module()))
-        out = tmp_path / f"{k.__name__}.cubin"
-        result = subprocess.run(
-            [_ptxas, "-arch=sm_90", "-o", str(out), str(path)],
-            capture_output=True,
-            text=True,
+    @pytest.mark.skipif(_nvcc is None, reason="nvcc not in PATH")
+    def test_broad_type_kernel_modules_reloc_compile(self, k, tmp_path):
+        result = _device_compile(
+            emit(k.module()), tmp_path / f"{k.__name__}.o"
         )
         assert result.returncode == 0, result.stderr
 
@@ -691,87 +729,10 @@ def _gpu_available() -> bool:
 
 
 @pytest.mark.skipif(not _gpu_available(), reason="no CUDA device visible")
-class TestDriverExecution:
-    """Internal-call end-to-end: JIT the kernel module and launch it on the GPU.
-
-    Uses only the CUDA driver API via ctypes — the same path pyptx's runtime
-    uses (cuModuleLoadData), without jax/cuda-python dependencies.
-    """
-
-    def test_kernel_calling_device_function(self):
-        libcuda = ctypes.CDLL("libcuda.so.1")
-        assert libcuda.cuInit(0) == 0
-        dev = ctypes.c_int()
-        assert libcuda.cuDeviceGet(ctypes.byref(dev), 0) == 0
-        ctx = ctypes.c_void_p()
-        # cuCtxCreate_v4 misbehaves via ctypes on some drivers; the primary
-        # context is what pyptx's runtime uses anyway.
-        assert libcuda.cuDevicePrimaryCtxRetain(ctypes.byref(ctx), dev) == 0
-        assert libcuda.cuCtxSetCurrent(ctx) == 0
-
-        text = emit(call_add_one.module())
-        mod = ctypes.c_void_p()
-        assert libcuda.cuModuleLoadData(ctypes.byref(mod), text.encode()) == 0, (
-            "driver JIT rejected the module"
-        )
-        fn = ctypes.c_void_p()
-        assert libcuda.cuModuleGetFunction(ctypes.byref(fn), mod, b"call_add_one") == 0
-
-        N = 256
-        hmem = (ctypes.c_uint * N)()
-        dmem = ctypes.c_void_p()
-        assert libcuda.cuMemAlloc_v2(ctypes.byref(dmem), N * 4) == 0
-
-        argptr = ctypes.c_void_p(dmem.value or 0)
-        args = (ctypes.c_void_p * 1)(ctypes.cast(ctypes.byref(argptr), ctypes.c_void_p))
-        assert libcuda.cuLaunchKernel(
-            fn, 1, 1, 1, 256, 1, 1, 0, None, args, None
-        ) == 0
-        assert libcuda.cuCtxSynchronize() == 0
-        assert libcuda.cuMemcpyDtoH_v2(ctypes.byref(hmem), dmem, N * 4) == 0
-
-        mismatches = [i for i in range(N) if hmem[i] != (i + 2) & 0xFFFFFFFF]
-        assert not mismatches, f"mismatched lanes: {mismatches[:5]}"
-
-    def test_kernel_calling_device_function_chain(self):
-        """Kernel -> outer -> inner: transitive internal calls on real HW."""
-        libcuda = ctypes.CDLL("libcuda.so.1")
-        assert libcuda.cuInit(0) == 0
-        dev = ctypes.c_int()
-        assert libcuda.cuDeviceGet(ctypes.byref(dev), 0) == 0
-        ctx = ctypes.c_void_p()
-        assert libcuda.cuDevicePrimaryCtxRetain(ctypes.byref(ctx), dev) == 0
-        assert libcuda.cuCtxSetCurrent(ctx) == 0
-
-        text = emit(call_d2d_outer.module())
-        mod = ctypes.c_void_p()
-        assert libcuda.cuModuleLoadData(ctypes.byref(mod), text.encode()) == 0, (
-            "driver JIT rejected the module"
-        )
-        fn = ctypes.c_void_p()
-        assert libcuda.cuModuleGetFunction(ctypes.byref(fn), mod, b"call_d2d_outer") == 0
-
-        N = 256
-        hmem = (ctypes.c_uint * N)()
-        dmem = ctypes.c_void_p()
-        assert libcuda.cuMemAlloc_v2(ctypes.byref(dmem), N * 4) == 0
-
-        argptr = ctypes.c_void_p(dmem.value or 0)
-        args = (ctypes.c_void_p * 1)(ctypes.cast(ctypes.byref(argptr), ctypes.c_void_p))
-        assert libcuda.cuLaunchKernel(
-            fn, 1, 1, 1, 256, 1, 1, 0, None, args, None
-        ) == 0
-        assert libcuda.cuCtxSynchronize() == 0
-        assert libcuda.cuMemcpyDtoH_v2(ctypes.byref(hmem), dmem, N * 4) == 0
-
-        # inner adds 1, outer adds 2: out[i] = i + 3.
-        mismatches = [i for i in range(N) if hmem[i] != (i + 3) & 0xFFFFFFFF]
-        assert not mismatches, f"mismatched lanes: {mismatches[:5]}"
-
-
-def _launch_kernel_module(text: str, name: str, nbytes: int) -> bytes:
-    """JIT ``text`` and launch kernel ``name`` with one pointer arg; return
-    the output buffer contents (256 lanes launched, single block)."""
+def _launch_linked(inputs: list, name: str, nbytes: int) -> bytes:
+    """JIT-link the inputs (caller PTX + definition PTX/cubins), load the
+    result, launch kernel ``name`` with one pointer arg; return the output
+    buffer contents (256 lanes launched, single block)."""
     libcuda = ctypes.CDLL("libcuda.so.1")
     assert libcuda.cuInit(0) == 0
     dev = ctypes.c_int()
@@ -780,9 +741,10 @@ def _launch_kernel_module(text: str, name: str, nbytes: int) -> bytes:
     assert libcuda.cuDevicePrimaryCtxRetain(ctypes.byref(ctx), dev) == 0
     assert libcuda.cuCtxSetCurrent(ctx) == 0
 
+    cubin = link(inputs)
     mod = ctypes.c_void_p()
-    assert libcuda.cuModuleLoadData(ctypes.byref(mod), text.encode()) == 0, (
-        "driver JIT rejected the module"
+    assert libcuda.cuModuleLoadData(ctypes.byref(mod), cubin) == 0, (
+        "driver rejected the linked image"
     )
     fn = ctypes.c_void_p()
     assert libcuda.cuModuleGetFunction(ctypes.byref(fn), mod, name.encode()) == 0
@@ -798,37 +760,146 @@ def _launch_kernel_module(text: str, name: str, nbytes: int) -> bytes:
     return bytes(buf)
 
 
+def _device_arch() -> str:
+    """PTX arch of device 0 via raw ctypes (no torch/jax dependency).
+
+    Needed for compiling native cubins: unlike PTX inputs, a cubin is
+    arch-locked, so the compile must match the linking context's device.
+    """
+    libcuda = ctypes.CDLL("libcuda.so.1")
+    assert libcuda.cuInit(0) == 0
+    dev = ctypes.c_int()
+    assert libcuda.cuDeviceGet(ctypes.byref(dev), 0) == 0
+    major, minor = ctypes.c_int(), ctypes.c_int()
+    # CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MAJOR = 75, _MINOR = 76
+    assert libcuda.cuDeviceGetAttribute(ctypes.byref(major), 75, dev) == 0
+    assert libcuda.cuDeviceGetAttribute(ctypes.byref(minor), 76, dev) == 0
+    return f"sm_{major.value}{minor.value}"
+
+
+@pytest.mark.skipif(not _gpu_available(), reason="no CUDA device visible")
+class TestDriverExecution:
+    """Link-time-bound calls end-to-end: JIT-link the caller with its
+    definition inputs and launch on real hardware.
+
+    Uses only the CUDA driver API via ctypes — the same path pyptx's
+    runtime uses (cuModuleLoadData of a linked image), without
+    jax/cuda-python dependencies.
+    """
+
+    def test_kernel_calling_device_function(self):
+        # call_add_one chains two calls: out[i] = add_one(add_one(i)) = i + 2.
+        data = _launch_linked(
+            [emit(call_add_one.module()), add_one.ptx(arch="sm_90")],
+            "call_add_one",
+            256 * 4,
+        )
+        for i in range(256):
+            (v,) = struct.unpack_from("<I", data, i * 4)
+            assert v == i + 2, f"lane {i}: {v}"
+
+    def test_kernel_calling_device_function_chain(self):
+        """Kernel -> outer -> inner: transitive references, three linked
+        inputs."""
+        data = _launch_linked(
+            [
+                emit(call_d2d_outer.module()),
+                d2d_outer.ptx(arch="sm_90"),
+                d2d_inner.ptx(arch="sm_90"),
+            ],
+            "call_d2d_outer",
+            256 * 4,
+        )
+        # inner adds 1, outer adds 2: out[i] = i + 3.
+        for i in range(256):
+            (v,) = struct.unpack_from("<I", data, i * 4)
+            assert v == i + 3, f"lane {i}: {v}"
+
+    @pytest.mark.skipif(_nvcc is None, reason="nvcc not in PATH")
+    def test_link_with_cpp_compiled_definition(self, tmp_path):
+        """The 'C++ cubin' provision path: a definition written against the
+        generated header, compiled by nvcc, JIT-linked with the pyptx
+        kernel that references it."""
+        (tmp_path / "add_one.cuh").write_text(add_one.cuda_declaration())
+        # nvcc preincludes <cuda_runtime.h> even for pure __device__ input,
+        # and the generated headers rely on __device__ — which the real
+        # cuda_runtime.h maps to __attribute__((device)). Minimal toolkits
+        # and pip-only CUDA installs may not ship runtime headers, so the
+        # stub reproduces that one definition on the include path.
+        (tmp_path / "cuda_runtime.h").write_text(
+            "#pragma once\n"
+            "#ifndef __device__\n"
+            "#define __device__ __attribute__((device))\n"
+            "#endif\n"
+        )
+        (tmp_path / "def.cu").write_text(
+            '#include "add_one.cuh"\n'
+            'extern "C" __device__ unsigned int add_one(unsigned int x) {\n'
+            "    return x + 1u;\n"
+            "}\n"
+        )
+        r = subprocess.run(
+            [
+                _nvcc, f"-arch={_device_arch()}", "-rdc=true", "-cubin",
+                "-I", str(tmp_path),
+                str(tmp_path / "def.cu"), "-o", str(tmp_path / "def.cubin"),
+            ],
+            capture_output=True,
+            text=True,
+        )
+        assert r.returncode == 0, r.stderr
+        data = _launch_linked(
+            [
+                emit(call_add_one.module()),
+                (tmp_path / "def.cubin").read_bytes(),
+            ],
+            "call_add_one",
+            256 * 4,
+        )
+        for i in range(256):
+            (v,) = struct.unpack_from("<I", data, i * 4)
+            assert v == i + 2, f"lane {i}: {v}"  # two chained calls
+
+
 @pytest.mark.skipif(not _gpu_available(), reason="no CUDA device visible")
 class TestBroadTypeExecution:
     """Runtime gates for the wider-scalar/void additions (compile + run)."""
 
     def test_u64_roundtrip(self):
-        data = _launch_kernel_module(
-            emit(call_p4_add64.module()), "call_p4_add64", 256 * 8
+        data = _launch_linked(
+            [emit(call_p4_add64.module()), p4_add64.ptx(arch="sm_90")],
+            "call_p4_add64",
+            256 * 8,
         )
         for i in range(256):
             (v,) = struct.unpack_from("<Q", data, i * 8)
             assert v == (i + 3) & 0xFFFFFFFFFFFFFFFF, f"lane {i}: {v}"
 
     def test_s64_roundtrip(self):
-        data = _launch_kernel_module(
-            emit(call_p4_neg64.module()), "call_p4_neg64", 256 * 8
+        data = _launch_linked(
+            [emit(call_p4_neg64.module()), p4_neg64.ptx(arch="sm_90")],
+            "call_p4_neg64",
+            256 * 8,
         )
         for i in range(256):
             (v,) = struct.unpack_from("<q", data, i * 8)
             assert v == -i, f"lane {i}: {v}"
 
     def test_f64_roundtrip(self):
-        data = _launch_kernel_module(
-            emit(call_p4_dmul.module()), "call_p4_dmul", 256 * 8
+        data = _launch_linked(
+            [emit(call_p4_dmul.module()), p4_dmul.ptx(arch="sm_90")],
+            "call_p4_dmul",
+            256 * 8,
         )
         for i in range(256):
             (v,) = struct.unpack_from("<d", data, i * 8)
             assert v == 2.0 * i, f"lane {i}: {v}"
 
     def test_f32_roundtrip(self):
-        data = _launch_kernel_module(
-            emit(call_p4_fmul.module()), "call_p4_fmul", 256 * 4
+        data = _launch_linked(
+            [emit(call_p4_fmul.module()), p4_fmul.ptx(arch="sm_90")],
+            "call_p4_fmul",
+            256 * 4,
         )
         for i in range(256):
             (v,) = struct.unpack_from("<f", data, i * 4)
@@ -837,8 +908,10 @@ class TestBroadTypeExecution:
     def test_void_call_roundtrip(self):
         # The kernel stores tid *before* calling the void function, so a
         # correct result proves the callseq was emitted and didn't clobber.
-        data = _launch_kernel_module(
-            emit(call_add_two_void.module()), "call_add_two_void", 256 * 4
+        data = _launch_linked(
+            [emit(call_add_two_void.module()), add_two_void.ptx(arch="sm_90")],
+            "call_add_two_void",
+            256 * 4,
         )
         for i in range(256):
             (v,) = struct.unpack_from("<I", data, i * 4)

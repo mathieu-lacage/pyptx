@@ -21,10 +21,11 @@ The traced object is used in two ways:
 
 - **Internal — called from pyptx kernels.** Call the object
   inside a ``@kernel`` body. The call emits an ABI-conformant PTX call site
-  (``call.uni`` inside a callseq block) and the device function's definition
-  is appended to the kernel's module, so a single ``.ptx`` contains the
-  ``.entry`` and every ``.func`` it calls. No toolchain is required: the
-  existing driver-JIT runtime path (``cuModuleLoadData``) works unchanged.
+  (``call.uni`` inside a callseq block); the kernel's module declares the
+  callee ``.extern .func`` and never embeds its definition. Provide the
+  definition at link time: either another pyptx module (JIT-link caller and
+  definitions with :mod:`pyptx.linker`), or a cubin compiled from CUDA C++
+  (``nvcc --device-c`` / ``-dlink``).
 
 - **External — called from CUDA C++.** Export the function
   as a standalone PTX module plus an ``extern "C"`` declaration header, then
@@ -43,6 +44,10 @@ The emitted PTX conventions match what NVCC produces:
   ``st.param`` marshalling, ``call.uni (retval0), name, (param0, ...);`` and
   ``ld.param`` for the result. Block-local names may repeat across callseq
   blocks (NVCC does the same).
+- A call requires a prototype: references to functions defined elsewhere
+  are declared ``.extern .func`` (NVCC rdc spelling, ``;`` after the
+  parameter list, retval named ``func_retval0``). ptxas rejects calls
+  without a prototype ("requires call prototype").
 
 All of the above was verified against NVCC 13.3 on ``sm_120``.
 """
@@ -52,7 +57,7 @@ from __future__ import annotations
 import functools
 import inspect
 import os
-from typing import Any, Callable, Iterable
+from typing import Any, Callable
 
 from pyptx._trace import get_ctx, trace_scope
 from pyptx.ir.nodes import (
@@ -166,9 +171,10 @@ class DeviceFunction:
                 )
 
         self._cached: Function | None = None
-        # Direct callees recorded while this function's body is traced
-        # (populated by __call__ via ctx.tracing_device_function).
-        self._deps: list[DeviceFunction] = []
+        # Device functions referenced by this one (populated by __call__
+        # while the body is traced); they are declared .extern in this
+        # function's exported module, never embedded.
+        self._extern_refs: list[DeviceFunction] = []
         functools.update_wrapper(self, fn)
 
     def __repr__(self) -> str:
@@ -184,8 +190,10 @@ class DeviceFunction:
 
         Emits a callseq block and returns the result register (``None`` for
         void functions). Arguments must be ``Reg`` objects whose widths match
-        the declared parameter types. The callee's ``.func`` definition is
-        appended to the enclosing module automatically.
+        the declared parameter types. The definition is *not* embedded in the
+        enclosing module: the module declares it ``.extern .func`` and the
+        definition must be provided at link time (another pyptx module
+        JIT-linked via :mod:`pyptx.linker`, or a C++ cubin).
         """
         from pyptx.reg import scalar as reg_scalar
 
@@ -198,10 +206,10 @@ class DeviceFunction:
                 f"argument(s), got {len(args)}"
             )
 
-        # Record usage so the enclosing module ships this definition:
-        # kernels collect into ctx.device_functions; a device-function body
-        # records the dependency on the function being traced (transitive
-        # callees are resolved at module-assembly time).
+        # Record the reference so the enclosing module can emit an
+        # ``.extern .func`` declaration: kernels collect into
+        # ctx.device_functions; a device-function body records the reference
+        # on the function being traced.
         if kind == "device_function":
             caller = getattr(ctx, "tracing_device_function", None)
             if caller is None:
@@ -209,8 +217,8 @@ class DeviceFunction:
                     f"pyptx: device function {self._name!r} called while "
                     f"tracing a device function, but no caller is active"
                 )
-            if self not in caller._deps:
-                caller._deps.append(self)
+            if self not in caller._extern_refs:
+                caller._extern_refs.append(self)
         else:
             recorded = getattr(ctx, "device_functions", None)
             if recorded is None:
@@ -303,9 +311,9 @@ class DeviceFunction:
 
         with trace_scope() as ctx:
             ctx.trace_kind = "device_function"  # type: ignore[attr-defined]
-            # Callees record their dependency on this function via __call__.
+            # Callees record their reference on this function via __call__.
             ctx.tracing_device_function = self  # type: ignore[attr-defined]
-            self._deps = []
+            self._extern_refs = []
 
             params: list[Param] = []
             bound: list[Reg] = []
@@ -373,6 +381,43 @@ class DeviceFunction:
         )
         return self._cached
 
+    # -- References -----------------------------------------------------------
+
+    def extern_declaration(self) -> Function:
+        """Return the ``.extern .func`` declaration for this function.
+
+        Built from the declared signature alone — the body is not traced.
+        Callers embed it in modules that reference, but do not define, this
+        function; ptxas rejects calls without such a prototype. NVCC rdc
+        spelling: parameter slots ``{name}_param_{i}``, the return slot is
+        literally ``func_retval0``, and the directive ends with ``;``.
+        """
+        params = tuple(
+            Param(
+                state_space=StateSpace.PARAM,
+                type=_untyped_param_type(dtype),
+                name=f"{self._name}_param_{i}",
+            )
+            for i, dtype in enumerate(self._args)
+        )
+        return_params: tuple[Param, ...] | None = None
+        if self._return_type is not None:
+            return_params = (
+                Param(
+                    state_space=StateSpace.PARAM,
+                    type=_untyped_param_type(self._return_type),
+                    name="func_retval0",
+                ),
+            )
+        return Function(
+            is_entry=False,
+            name=self._name,
+            params=params,
+            return_params=return_params,
+            body=(),
+            linking=LinkingDirective.EXTERN,
+        )
+
     # -- External use: export ------------------------------------------------
 
     def module(
@@ -381,11 +426,12 @@ class DeviceFunction:
         arch: str | None = None,
         version: tuple[int, int] | None = None,
     ) -> Module:
-        """Build a standalone PTX module containing this device function.
+        """Build a standalone PTX module defining this device function.
 
-        Any device functions this one calls are included, each defined
-        before its caller; the exported ``extern "C"`` header still only
-        declares this function.
+        Device functions this one calls are referenced, not embedded: the
+        module declares them ``.extern .func`` and their definitions must be
+        supplied at link time (each callee exports its own module via its
+        own ``module()``/``ptx()``, or is provided as a C++ cubin).
         """
         from pyptx.kernel import _default_version_for_arch
 
@@ -396,13 +442,16 @@ class DeviceFunction:
                 f"pass arch=... to @device_function or to module()"
             )
         ver = version or self._version or _default_version_for_arch(arch)
+        definition = self.function()  # trace (cached); populates _extern_refs
+        directives: list[Any] = [
+            ref.extern_declaration() for ref in self._extern_refs
+        ]
+        directives.append(definition)
         return Module(
             version=Version(ver[0], ver[1]),
             target=Target((arch,)),
             address_size=AddressSize(64),
-            directives=tuple(
-                df.function() for df in _ordered_with_deps((self,))
-            ),
+            directives=tuple(directives),
         )
 
     def ptx(
@@ -472,33 +521,6 @@ class DeviceFunction:
             _ensure_parent_dir(header)
             with open(header, "w") as f:
                 f.write(self.cuda_declaration())
-
-
-def _ordered_with_deps(
-    direct: Iterable[DeviceFunction],
-) -> list[DeviceFunction]:
-    """Return ``direct`` plus their transitive callees, callees first.
-
-    Traces each function on the way (idempotent — ``function()`` caches),
-    which is what populates ``_deps``; dependencies discovered mid-trace
-    are included. Used for module assembly so the emitted module defines
-    every callee's ``.func`` before its caller.
-    """
-    ordered: list[DeviceFunction] = []
-    seen: set[DeviceFunction] = set()
-
-    def visit(df: DeviceFunction) -> None:
-        if df in seen:
-            return
-        seen.add(df)
-        df.function()
-        for dep in df._deps:
-            visit(dep)
-        ordered.append(df)
-
-    for df in direct:
-        visit(df)
-    return ordered
 
 
 def _ensure_parent_dir(path: str) -> None:

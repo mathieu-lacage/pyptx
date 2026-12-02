@@ -136,15 +136,28 @@ Trace (once) and return the ``ir.nodes.Function``.
 The node has ``is_entry=False`` and external (``.visible``) linkage.
 The frozen result is cached and safe to share across modules.
 
+#### `extern_declaration() -> 'Function'`
+
+- Kind: `method`
+
+Return the ``.extern .func`` declaration for this function.
+
+Built from the declared signature alone — the body is not traced.
+Callers embed it in modules that reference, but do not define, this
+function; ptxas rejects calls without such a prototype. NVCC rdc
+spelling: parameter slots ``{name}_param_{i}``, the return slot is
+literally ``func_retval0``, and the directive ends with ``;``.
+
 #### `module(*, arch: 'str | None' = None, version: 'tuple[int, int] | None' = None) -> 'Module'`
 
 - Kind: `method`
 
-Build a standalone PTX module containing this device function.
+Build a standalone PTX module defining this device function.
 
-Any device functions this one calls are included, each defined
-before its caller; the exported ``extern "C"`` header still only
-declares this function.
+Device functions this one calls are referenced, not embedded: the
+module declares them ``.extern .func`` and their definitions must be
+supplied at link time (each callee exports its own module via its
+own ``module()``/``ptx()``, or is provided as a C++ cubin).
 
 #### `ptx(*, arch: 'str | None' = None, version: 'tuple[int, int] | None' = None) -> 'str'`
 
@@ -613,7 +626,7 @@ Raises:
 
 - Kind: `attribute`
 
-- Value: `<built-in method cache_info of functools._lru_cache_wrapper object at 0x7f21dae09430>`
+- Value: `<built-in method cache_info of functools._lru_cache_wrapper object at 0x7fd00ac094e0>`
 
 Report cache statistics
 
@@ -621,6 +634,6 @@ Report cache statistics
 
 - Kind: `attribute`
 
-- Value: `<built-in method cache_clear of functools._lru_cache_wrapper object at 0x7f21dae09430>`
+- Value: `<built-in method cache_clear of functools._lru_cache_wrapper object at 0x7fd00ac094e0>`
 
 Clear the cache and cache statistics

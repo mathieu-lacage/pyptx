@@ -25,10 +25,11 @@ The traced object is used in two ways:
 
 - **Internal — called from pyptx kernels.** Call the object
   inside a ``@kernel`` body. The call emits an ABI-conformant PTX call site
-  (``call.uni`` inside a callseq block) and the device function's definition
-  is appended to the kernel's module, so a single ``.ptx`` contains the
-  ``.entry`` and every ``.func`` it calls. No toolchain is required: the
-  existing driver-JIT runtime path (``cuModuleLoadData``) works unchanged.
+  (``call.uni`` inside a callseq block); the kernel's module declares the
+  callee ``.extern .func`` and never embeds its definition. Provide the
+  definition at link time: either another pyptx module (JIT-link caller and
+  definitions with :mod:`pyptx.linker`), or a cubin compiled from CUDA C++
+  (``nvcc --device-c`` / ``-dlink``).
 
 - **External — called from CUDA C++.** Export the function
   as a standalone PTX module plus an ``extern "C"`` declaration header, then
@@ -47,6 +48,10 @@ The emitted PTX conventions match what NVCC produces:
   ``st.param`` marshalling, ``call.uni (retval0), name, (param0, ...);`` and
   ``ld.param`` for the result. Block-local names may repeat across callseq
   blocks (NVCC does the same).
+- A call requires a prototype: references to functions defined elsewhere
+  are declared ``.extern .func`` (NVCC rdc spelling, ``;`` after the
+  parameter list, retval named ``func_retval0``). ptxas rejects calls
+  without a prototype ("requires call prototype").
 
 All of the above was verified against NVCC 13.3 on ``sm_120``.
 
@@ -78,15 +83,28 @@ Trace (once) and return the ``ir.nodes.Function``.
 The node has ``is_entry=False`` and external (``.visible``) linkage.
 The frozen result is cached and safe to share across modules.
 
+#### `extern_declaration() -> 'Function'`
+
+- Kind: `method`
+
+Return the ``.extern .func`` declaration for this function.
+
+Built from the declared signature alone — the body is not traced.
+Callers embed it in modules that reference, but do not define, this
+function; ptxas rejects calls without such a prototype. NVCC rdc
+spelling: parameter slots ``{name}_param_{i}``, the return slot is
+literally ``func_retval0``, and the directive ends with ``;``.
+
 #### `module(*, arch: 'str | None' = None, version: 'tuple[int, int] | None' = None) -> 'Module'`
 
 - Kind: `method`
 
-Build a standalone PTX module containing this device function.
+Build a standalone PTX module defining this device function.
 
-Any device functions this one calls are included, each defined
-before its caller; the exported ``extern "C"`` header still only
-declares this function.
+Device functions this one calls are referenced, not embedded: the
+module declares them ``.extern .func`` and their definitions must be
+supplied at link time (each callee exports its own module via its
+own ``module()``/``ptx()``, or is provided as a C++ cubin).
 
 #### `ptx(*, arch: 'str | None' = None, version: 'tuple[int, int] | None' = None) -> 'str'`
 

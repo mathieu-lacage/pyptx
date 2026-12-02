@@ -752,9 +752,10 @@ class Kernel:
                     directives=tuple(func_directives),
                 )
 
-                # Device functions called during this trace (internal calls): their
-                # .func definitions get appended to the module so the kernel
-                # and everything it calls ship in a single .ptx.
+                # Device functions referenced during this trace (internal
+                # calls): only their names are needed — the module declares
+                # them .extern and the definitions are supplied at link
+                # time, never embedded.
                 device_functions = tuple(dict.fromkeys(
                     getattr(ctx, "device_functions", ()) or (),
                 ))
@@ -783,14 +784,12 @@ class Kernel:
                 alignment=128,
                 linking=LD.EXTERN,
             ))
-        # Device functions called by this kernel, plus their transitive
-        # callees (each callee defined before its caller): .entry stays
-        # last so the module reads .func definitions first, then the
-        # entry point.
-        from pyptx.device_function import _ordered_with_deps
-
-        for df in _ordered_with_deps(device_functions):
-            module_directives.append(df.function())
+        # Device functions called by this kernel are referenced, not
+        # embedded: emit .extern .func declarations so every call has a
+        # prototype (definitions are provided at link time). The .entry
+        # stays last.
+        for df in device_functions:
+            module_directives.append(df.extern_declaration())
         module_directives.append(func)
 
         module = Module(
