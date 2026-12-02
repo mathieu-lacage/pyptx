@@ -77,6 +77,13 @@ _INT_TYPE = ModifierGroup("type", _INT_TYPES, required=True)
 _FLOAT_TYPE = ModifierGroup("type", _FLOAT_TYPES, required=True)
 _BIT_TYPE = ModifierGroup("type", _BIT_TYPES, required=True)
 
+# cvt destination/source types: the base set plus the packed FP4/FP8/FP6
+# pairs (and the scale pair) from the sm_89+ / sm_100a+ cvt forms. The
+# e2m1x2 destination is a .b8 register, e4m3x2/e5m2x2 a .b16.
+_CVT_TYPES = _ALL_TYPES + (
+    ".e2m1x2", ".e2m3x2", ".e3m2x2", ".e4m3x2", ".e5m2x2", ".ue8m0x2",
+)
+
 _SCOPE = ModifierGroup("scope", (".cta", ".gpu", ".sys"))
 _SPACE = ModifierGroup(
     "space",
@@ -130,12 +137,14 @@ _register(
             ModifierGroup("rounding", (".rn", ".rz", ".rm", ".rp", ".rni", ".rzi", ".rmi", ".rpi")),
             ModifierGroup("ftz", (".ftz",)),
             ModifierGroup("sat", (".sat",)),
-            ModifierGroup("dst_type", _ALL_TYPES, required=True),
-            ModifierGroup("src_type", _ALL_TYPES, required=True),
+            ModifierGroup("satfinite", (".satfinite",)),
+            ModifierGroup("relu", (".relu",)),
+            ModifierGroup("dst_type", _CVT_TYPES, required=True),
+            ModifierGroup("src_type", _CVT_TYPES, required=True),
         ),
-        operand_pattern="d, a",
+        operand_pattern="d, a | d, a, b (packed two-source form)",
         min_operands=2,
-        max_operands=2,
+        max_operands=3,
         description="Convert between types",
     ),
     InstructionSpec(

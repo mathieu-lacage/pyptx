@@ -4004,24 +4004,87 @@ def cvt(
     dst_type: PtxType,
     src_type: PtxType,
     dst: Reg,
-    src: Any,
+    src: Any = None,
     *,
     rounding: str | None = None,
     ftz: bool = False,
     sat: bool = False,
+    satfinite: bool = False,
+    relu: bool = False,
+    hi: Any = None,
+    lo: Any = None,
     pred: Reg | NegPred | None = None,
 ) -> None:
-    """Emit cvt[.rnd][.ftz][.sat].{dst_type}.{src_type} dst, src;"""
+    """Emit cvt[.rnd][.ftz][.sat|.satfinite][.relu].{dst_type}.{src_type}.
+
+    Two call shapes:
+
+    - Single source (the classic form)::
+
+        ptx.cvt(f32, s32, d, a, rounding="rn")
+
+    - Packed two-source form for the FP4/FP8 pairs — pass ``hi`` and
+      ``lo`` instead of ``src``::
+
+        ptx.cvt(e2m1x2, f32, d, hi=a, lo=b, rounding="rn", satfinite=True)
+
+      PTX stores the value converted from ``a`` in the **upper** half
+      of ``d`` and ``b`` in the lower half — easy to get backwards, so
+      the arguments are named ``hi``/``lo``. ``cvt.rn.satfinite
+      .e2m1x2.f32 d, a, b`` writes a .b8 register; ``.e4m3x2`` a .b16.
+
+    ``satfinite`` saturates to the destination format's finite range
+    (e.g. ±6 for e2m1, ±448 for e4m3); ``relu`` clamps negatives to
+    zero after conversion. The expansion direction keeps a single
+    source: ``cvt.rn.f16x2.e2m1x2 d, a`` unpacks a .b8 into two f16 in
+    a .b32 destination.
+    """
+    if (hi is None) != (lo is None):
+        raise ValueError(
+            "cvt packed form needs both hi= and lo= (the two fp32 "
+            "sources); got "
+            + ("hi without lo" if lo is None else "lo without hi")
+        )
+    if src is None and hi is None:
+        raise ValueError(
+            "cvt needs a source: pass src (single source) or hi= and lo= "
+            "(packed two-source form)"
+        )
+    if src is not None and hi is not None:
+        raise ValueError(
+            "cvt takes either src= (single source) or hi=/lo= (packed "
+            "two-source form), not both"
+        )
+
+    two_source = hi is not None
     mods: list[str] = []
     if rounding is not None:
         mods.append(f".{rounding}")
+    # Modifier order differs by destination family: the packed FP4/FP8
+    # forms write [.satfinite][.relu] after the rounding (PTX ISA
+    # 9.5 cvt grammar, f8x2type/f4x2type/f6x2type lines), while the
+    # .f16/.bf16 destinations write [.relu][.satfinite].
+    packed_dst = dst_type.name.endswith("x2") and dst_type.name.startswith(
+        ("e2m1", "e2m3", "e3m2", "e4m3", "e5m2", "ue5m3", "ue8m0")
+    )
+    if packed_dst:
+        if satfinite:
+            mods.append(".satfinite")
+        if relu:
+            mods.append(".relu")
+    else:
+        if relu:
+            mods.append(".relu")
+        if satfinite:
+            mods.append(".satfinite")
     if ftz:
         mods.append(".ftz")
     if sat:
         mods.append(".sat")
     mods.append(dst_type.ptx)
     mods.append(src_type.ptx)
-    _emit("cvt", tuple(mods), (dst, src), pred=pred)
+    operands = (dst, hi, lo) if two_source else (dst, src)
+    _emit("cvt", tuple(mods), operands, pred=pred)
 
 
 def ld(
@@ -4820,7 +4883,7 @@ def _codegen_setp(inst: Instruction, cg: Any) -> str | None:
 
 
 def _codegen_cvt(inst: Instruction, cg: Any) -> str | None:
-    if inst.opcode != "cvt" or len(inst.operands) != 2:
+    if inst.opcode != "cvt" or len(inst.operands) not in (2, 3):
         return None
     mods = list(inst.modifiers)
     if len(mods) < 2:
@@ -4835,12 +4898,18 @@ def _codegen_cvt(inst: Instruction, cg: Any) -> str | None:
     rounding = None
     ftz = False
     sat = False
+    satfinite = False
+    relu = False
     for m in extras:
         s = _strip_dot(m)
         if s == "ftz":
             ftz = True
         elif s == "sat":
             sat = True
+        elif s == "satfinite":
+            satfinite = True
+        elif s == "relu":
+            relu = True
         else:
             rounding = s
     extra_kwargs: list[str] = []
@@ -4850,7 +4919,20 @@ def _codegen_cvt(inst: Instruction, cg: Any) -> str | None:
         extra_kwargs.append("ftz=True")
     if sat:
         extra_kwargs.append("sat=True")
+    if satfinite:
+        extra_kwargs.append("satfinite=True")
+    if relu:
+        extra_kwargs.append("relu=True")
     extra_str = (", " + ", ".join(extra_kwargs)) if extra_kwargs else ""
+    if len(inst.operands) == 3:
+        # Packed two-source form: PTX puts operand a (hi) in the upper
+        # half of d.
+        return (
+            f"ptx.cvt({dst_t}, {src_t}, {cg.operand(inst.operands[0])}, "
+            f"hi={cg.operand(inst.operands[1])}, "
+            f"lo={cg.operand(inst.operands[2])}"
+            f"{extra_str}{_pred_suffix(inst, cg)})"
+        )
     return (
         f"ptx.cvt({dst_t}, {src_t}, {cg.operand(inst.operands[0])}, "
         f"{cg.operand(inst.operands[1])}{extra_str}{_pred_suffix(inst, cg)})"
