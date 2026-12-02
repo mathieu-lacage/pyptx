@@ -72,7 +72,32 @@ class DeviceFunction(fn: 'Callable', args: 'tuple[PtxType, ...]', return_type: '
 
 A traced PTX device function. Create with :func:`device_function`.
 
+Keyword-only parameters in the body's signature are *template
+parameters*: they are baked into the trace as plain Python values.
+:meth:`specialize` returns variants with the values pinned, one PTX
+symbol per variant; the unspecialized base traces with the signature
+defaults.
+
 ### Members
+
+#### `specialize(*, name: 'str | None' = None, **template: 'Any') -> "'DeviceFunction'"`
+
+- Kind: `method`
+
+Return a variant of this device function with template parameters
+pinned to concrete values.
+
+Each variant is a distinct PTX symbol: the default name is the root
+name suffixed with the sorted template values (``scale_add_SCALE4``);
+pass ``name=`` to override it. Variants are memoized per root, so
+repeated binds of the same values return the same object — and
+therefore the same traced ``.func``. Specializing a specialization
+merges the values and re-mangles from the root name.
+
+Template values are trace-time Python values — array counts,
+immediates, ``if``-elision — never registers. The ``.param`` ABI
+(``args``/``return_type``) is fixed at decoration and shared by all
+variants.
 
 #### `function() -> 'Function'`
 
@@ -158,6 +183,9 @@ Args:
     return_type: scalar PtxType of the return value, or None for void.
     arch: optional default target for external-use export (e.g. "sm_120").
     version: optional PTX ISA version override for external-use export.
+
+Keyword-only parameters in the decorated function's signature are
+template parameters, pinned with :meth:`DeviceFunction.specialize`.
 
 Example:
 

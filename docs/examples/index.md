@@ -27,6 +27,17 @@ JAX and PyTorch references.
 
     `~70 lines · both integration modes · no GPU required`
 
+-   :material-puzzle: **[Device function: specialize](device_functions/scale_add.md)**
+
+    ---
+
+    Pin template parameters into a device-function body with
+    `.specialize(**kw)`: one body, many PTX symbols
+    (`scale_add_SCALE2` / `scale_add_SCALE4`), two `.extern`
+    references from one kernel, per-variant exports.
+
+    `~150 lines · variants across the linker and NVCC paths · no GPU required`
+
 </div>
 
 ## Blackwell production kernels

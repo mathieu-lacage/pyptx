@@ -33,9 +33,9 @@ sequence for you. A `return_type=None` function is a void function and
 returns nothing.
 
 Arguments and return types are 32- or 64-bit scalar PTX types
-(`u32`, `s32`, `u64`, `s64`, `f32`, `f64`). Device functions are traced
-exactly once — there are no template parameters to specialize on.
-Narrower scalars (`u8`, `s16`, `f16`, `bf16`, ...) and `pred` are
+(`u32`, `s32`, `u64`, `s64`, `f32`, `f64`). Keyword-only body parameters
+are *template parameters* — see [Template Parameters](#template-parameters)
+below. Narrower scalars (`u8`, `s16`, `f16`, `bf16`, ...) and `pred` are
 rejected at decoration time.
 
 ## Calls From a Kernel
@@ -204,6 +204,62 @@ cubin = link([
 
 The `extern "C"` header declares only the function you exported; helpers
 stay private unless you export (and link) them too.
+
+## Template Parameters
+
+Keyword-only parameters in the body's signature are **template
+parameters**: they are baked into the trace as plain Python values, the
+same rule `@kernel` uses. The unspecialized function traces with the
+signature defaults; `.specialize(**kw)` returns a *variant* with the
+values pinned — and a variant is a distinct PTX symbol:
+
+```python
+@device_function(args=(u32,), return_type=u32)
+def scale_add(x, *, SCALE=2):
+    r = reg.scalar(u32)
+    ptx.add(u32, r, x, SCALE)          # SCALE is a plain int at trace time
+    ptx.add(u32, r, r, 1)
+    return r
+
+fast = scale_add.specialize(SCALE=4)   # binds the symbol scale_add_SCALE4
+```
+
+Bind once (a variant object *is* one symbol), then call the variant like
+any device function. The callseq, the `.extern .func` declaration and the
+`extern "C"` header all carry the mangled name; each variant exports its
+own definition module, so link every variant you call:
+
+```python
+cubin = link([
+    caller.ptx(),
+    scale_add.specialize(SCALE=2).ptx(arch=arch),
+    scale_add.specialize(SCALE=4).ptx(arch=arch),
+])
+```
+
+The rules:
+
+- **One bind, one symbol.** The default name is the root name suffixed
+  with the sorted values (`scale_add_SCALE4`); pass `name="fast_path"` to
+  choose your own. Binds are memoized per function, so repeated
+  `.specialize(SCALE=4)` calls return the same object — and the same
+  traced `.func`. Specializing a specialization merges the values and
+  re-mangles from the root name (`fast.specialize(SCALE=8)` is
+  `scale_add_SCALE8`, not `..._SCALE4_SCALE8`).
+- **Values are trace-time Python, never registers.** Use them for array
+  counts (`reg.array(f32, N // 32)`), immediate operands, and Python
+  `if`-elision in the body. The `.param` ABI (`args=`/`return_type`) is
+  fixed at decoration and shared by every variant — positional parameters
+  stay registers, exactly like `@kernel` (keyword-only = baked in,
+  positional = runtime).
+- **Collisions fail at bind time.** Shadowing the base's own symbol,
+  reusing a sibling variant's name for different values, or aliasing an
+  existing bind to a new name all raise immediately — not later, inside
+  ptxas or the linker.
+- **A template parameter without a default must be pinned.** A body with
+  `def scale_add(x, *, SCALE)` cannot trace or be called until
+  `.specialize(SCALE=...)` fixes the value: the symbol would otherwise
+  reference a definition that cannot be built.
 
 ## External Calls: From CUDA C++
 
