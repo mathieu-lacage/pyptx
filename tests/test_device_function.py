@@ -11,10 +11,13 @@ automatically when the toolchain / device is unavailable.
 """
 
 import ctypes
+import glob
+import os
 import re
 import shutil
 import struct
 import subprocess
+import sysconfig
 from pathlib import Path
 
 import pytest
@@ -25,7 +28,7 @@ from pyptx.device_function import DeviceFunction
 from pyptx.emitter import emit
 from pyptx.ir.nodes import Block, Function, Instruction
 from pyptx.ir.types import LinkingDirective
-from pyptx.linker import link
+from pyptx.linker import link, nvjitlink_available
 from pyptx.parser import parse
 from pyptx.types import PtxType, bf16, f16, f32, f64, s16, s64, u32, u64, u8
 
@@ -174,6 +177,14 @@ class TestCallSite:
         assert ".extern .func noop\n()\n;" in text
         # Roundtrip: the declaration survives parse -> emit unchanged.
         assert ".extern .func noop\n()\n;" in emit(parse(text))
+
+    def test_optimizer_leaves_declarations_untouched(self):
+        # The optimizer walks bodies; a declaration has none and must pass
+        # through unchanged (plan §3.4: passes skip declarations).
+        from pyptx.ir.optimize import optimize_module
+
+        text = emit(call_add_one.module())
+        assert emit(optimize_module(parse(text))) == text
 
     def test_callseq_golden(self):
         text = emit(call_add_one.module())
@@ -599,6 +610,71 @@ class TestValidation:
 # ---------------------------------------------------------------------------
 
 
+class TestAssemblyErrors:
+    """Friendly failures for contradictory references (plan §3.5)."""
+
+    @staticmethod
+    def _named(name: str, args, ret) -> DeviceFunction:
+        # A DeviceFunction with an overridden PTX name: the body is never
+        # traced for declarations, so a stub is enough.
+        df = DeviceFunction(lambda p: None, args, ret)
+        df._name = name
+        return df
+
+    def test_kernel_rejects_conflicting_signatures(self):
+        a = self._named("dup", (u32,), u32)
+        b = self._named("dup", (u32,), None)
+
+        @kernel(raw_params=(("u64.ptr.global.palign1", "out"),), block=(64, 1, 1), arch="sm_90")
+        def calls_both(out):
+            tid = reg.from_(ptx.special.tid.x(), u32)
+            y = a(tid)
+            b(y)
+            ptx.ret()
+
+        with pytest.raises(ValueError, match="conflicting signatures"):
+            calls_both.module()
+
+    def test_device_function_rejects_conflicting_signatures(self):
+        a = self._named("dup", (u32,), u32)
+        b = self._named("dup", (u32,), None)
+
+        @device_function(args=(u32,), return_type=u32, arch="sm_90")
+        def outer(x):
+            y = a(x)
+            b(y)
+            r = reg.scalar(u32)
+            ptx.add(u32, r, y, 1)
+            return r
+
+        with pytest.raises(ValueError, match="conflicting signatures"):
+            outer.module()
+
+    def test_same_name_same_signature_is_legal(self):
+        a = self._named("dup", (u32,), u32)
+        b = self._named("dup", (u32,), u32)
+
+        @kernel(raw_params=(("u64.ptr.global.palign1", "out"),), block=(64, 1, 1), arch="sm_90")
+        def calls_both(out):
+            tid = reg.from_(ptx.special.tid.x(), u32)
+            a(tid)
+            b(tid)
+            ptx.ret()
+
+        text = emit(calls_both.module())
+        assert text.count(".extern .func") == 2
+
+    def test_unresolved_externs_helper(self):
+        from pyptx.kernel import _unresolved_externs
+
+        assert _unresolved_externs(call_add_one.module()) == ("add_one",)
+        # Transitive: the kernel references only its direct callee; the
+        # callee's own references live in the callee's module.
+        assert _unresolved_externs(call_d2d_outer.module()) == ("d2d_outer",)
+        # A definition-only module resolves everything.
+        assert _unresolved_externs(add_one.module(arch="sm_90")) == ()
+
+
 class TestExport:
     def test_export_writes_files(self, tmp_path):
         ptx_path = tmp_path / "build" / "add_one.ptx"
@@ -728,7 +804,6 @@ def _gpu_available() -> bool:
         return False
 
 
-@pytest.mark.skipif(not _gpu_available(), reason="no CUDA device visible")
 def _launch_linked(inputs: list, name: str, nbytes: int) -> bytes:
     """JIT-link the inputs (caller PTX + definition PTX/cubins), load the
     result, launch kernel ``name`` with one pointer arg; return the output
@@ -777,6 +852,116 @@ def _device_arch() -> str:
     return f"sm_{major.value}{minor.value}"
 
 
+# nvcc preincludes <cuda_runtime.h> even for pure __device__ input, and the
+# generated headers rely on __device__ — which the real cuda_runtime.h maps
+# to __attribute__((device)). Minimal toolkits and pip-only CUDA installs
+# may not ship runtime headers, so this stub reproduces that one definition
+# on the include path.
+_CUDA_RUNTIME_STUB = (
+    "#pragma once\n"
+    "#ifndef __device__\n"
+    "#define __device__ __attribute__((device))\n"
+    "#endif\n"
+)
+
+_DEF_CU = (
+    '#include "add_one.cuh"\n'
+    'extern "C" __device__ unsigned int add_one(unsigned int x) {\n'
+    "    return x + 1u;\n"
+    "}\n"
+)
+
+
+def _cuda_header_dirs() -> list[str]:
+    """Extra ``-I`` dirs for nvcc, completing sparse toolkit installs.
+
+    The host stub nvcc generates for object output (``-dc``) includes
+    ``builtin_types.h`` (via ``crt/host_runtime.h``). Some minimal CUDA
+    installs ship the ``crt/`` stubs but not the runtime headers; the pip
+    wheels (``nvidia/*/include``) carry the full set. No-op when nvcc's
+    own tree already has the header. ``PYPTX_CUDA_INCLUDE`` (colon
+    separated) overrides the discovery.
+    """
+    env = os.environ.get("PYPTX_CUDA_INCLUDE")
+    if env is not None:
+        return [p for p in env.split(":") if p]
+
+    # nvcc's own include tree: <toolkit>/targets/<triple>/include or
+    # <toolkit>/include.
+    if _nvcc:
+        root = os.path.dirname(os.path.dirname(os.path.realpath(_nvcc)))
+        toolkit_dirs = [
+            os.path.join(root, "targets", "*", "include"),
+            os.path.join(root, "include"),
+        ]
+        if any(
+            glob.glob(os.path.join(d, "builtin_types.h")) for d in toolkit_dirs
+        ):
+            return []
+
+    dirs: list[str] = []
+    purelib = sysconfig.get_path("purelib")
+    if purelib:
+        dirs.extend(sorted(glob.glob(os.path.join(purelib, "nvidia", "*", "include"))))
+    return [d for d in dirs if os.path.isfile(os.path.join(d, "builtin_types.h"))]
+
+
+def _compile_cpp_definition(tmp_path, extra_flags: list) -> bytes:
+    """Compile the C++ definition of add_one against the generated header.
+
+    Returns the bytes of the result (a cubin, or a relocatable object with
+    ``extra_flags=["-dc"]``-style flags handled by the caller's flags).
+    Callers guarantee nvcc exists (skipif) and a visible device (arch).
+    """
+    (tmp_path / "cuda_runtime.h").write_text(_CUDA_RUNTIME_STUB)
+    (tmp_path / "add_one.cuh").write_text(add_one.cuda_declaration())
+    (tmp_path / "def.cu").write_text(_DEF_CU)
+    out = tmp_path / ("def.cubin" if "-cubin" in extra_flags else "def.o")
+    cmd = [_nvcc, f"-arch={_device_arch()}", "-rdc=true",
+           "-allow-unsupported-compiler"]
+    for d in _cuda_header_dirs():
+        cmd += ["-I", d]
+    cmd += [*extra_flags, "-I", str(tmp_path), str(tmp_path / "def.cu"),
+            "-o", str(out)]
+    r = subprocess.run(cmd, capture_output=True, text=True)
+    assert r.returncode == 0, r.stderr
+    return out.read_bytes()
+
+
+@pytest.mark.skipif(not nvjitlink_available(), reason="libnvJitLink not available")
+class TestLink:
+    """Offline linking through libnvJitLink — no GPU, no CUDA context.
+
+    These run anywhere the library is present (toolkit or the
+    nvidia-nvjitlink pip wheel); the linked cubin's correctness on real
+    hardware is pinned by the TestDriverExecution launches above.
+    """
+
+    def test_ptx_plus_ptx_produces_elf_cubin(self):
+        cubin = link(
+            [emit(call_add_one.module()), add_one.ptx(arch="sm_90")],
+            arch="sm_90",
+        )
+        assert cubin.startswith(b"\x7fELF")
+
+    def test_missing_definition_named_in_error(self):
+        with pytest.raises(RuntimeError, match="add_one"):
+            link([emit(call_add_one.module())], arch="sm_90")
+
+    def test_arch_required_without_device_detection(self):
+        # Force the no-device path regardless of the test machine: the
+        # driver cannot be loaded when it does not exist.
+        import unittest.mock as mock
+
+        with mock.patch("pyptx.linker._detect_arch", return_value=None):
+            with pytest.raises(ValueError, match="pass arch="):
+                link([add_one.ptx(arch="sm_90")])
+
+    def test_bad_input_kind_rejected(self):
+        with pytest.raises(ValueError, match="unknown input kind"):
+            link([add_one.ptx(arch="sm_90"), (b"\x7fELF", "bogus")], arch="sm_90")
+
+
 @pytest.mark.skipif(not _gpu_available(), reason="no CUDA device visible")
 class TestDriverExecution:
     """Link-time-bound calls end-to-end: JIT-link the caller with its
@@ -820,45 +1005,30 @@ class TestDriverExecution:
         """The 'C++ cubin' provision path: a definition written against the
         generated header, compiled by nvcc, JIT-linked with the pyptx
         kernel that references it."""
-        (tmp_path / "add_one.cuh").write_text(add_one.cuda_declaration())
-        # nvcc preincludes <cuda_runtime.h> even for pure __device__ input,
-        # and the generated headers rely on __device__ — which the real
-        # cuda_runtime.h maps to __attribute__((device)). Minimal toolkits
-        # and pip-only CUDA installs may not ship runtime headers, so the
-        # stub reproduces that one definition on the include path.
-        (tmp_path / "cuda_runtime.h").write_text(
-            "#pragma once\n"
-            "#ifndef __device__\n"
-            "#define __device__ __attribute__((device))\n"
-            "#endif\n"
-        )
-        (tmp_path / "def.cu").write_text(
-            '#include "add_one.cuh"\n'
-            'extern "C" __device__ unsigned int add_one(unsigned int x) {\n'
-            "    return x + 1u;\n"
-            "}\n"
-        )
-        r = subprocess.run(
-            [
-                _nvcc, f"-arch={_device_arch()}", "-rdc=true", "-cubin",
-                "-I", str(tmp_path),
-                str(tmp_path / "def.cu"), "-o", str(tmp_path / "def.cubin"),
-            ],
-            capture_output=True,
-            text=True,
-        )
-        assert r.returncode == 0, r.stderr
+        def_cubin = _compile_cpp_definition(tmp_path, ["-cubin"])
         data = _launch_linked(
-            [
-                emit(call_add_one.module()),
-                (tmp_path / "def.cubin").read_bytes(),
-            ],
+            [emit(call_add_one.module()), def_cubin],
             "call_add_one",
             256 * 4,
         )
         for i in range(256):
             (v,) = struct.unpack_from("<I", data, i * 4)
             assert v == i + 2, f"lane {i}: {v}"  # two chained calls
+
+    @pytest.mark.skipif(_nvcc is None, reason="nvcc not in PATH")
+    def test_link_with_relocatable_object_input(self, tmp_path):
+        """The same definition as an ``nvcc -dc`` object file — passed with
+        an explicit ``"object"`` input kind (a relocatable object is ELF
+        device code, not a cubin)."""
+        def_obj = _compile_cpp_definition(tmp_path, ["-dc"])
+        data = _launch_linked(
+            [emit(call_add_one.module()), (def_obj, "object")],
+            "call_add_one",
+            256 * 4,
+        )
+        for i in range(256):
+            (v,) = struct.unpack_from("<I", data, i * 4)
+            assert v == i + 2, f"lane {i}: {v}"
 
 
 @pytest.mark.skipif(not _gpu_available(), reason="no CUDA device visible")

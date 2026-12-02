@@ -57,7 +57,7 @@ from __future__ import annotations
 import functools
 import inspect
 import os
-from typing import Any, Callable
+from typing import Any, Callable, Iterable
 
 from pyptx._trace import get_ctx, trace_scope
 from pyptx.ir.nodes import (
@@ -443,6 +443,7 @@ class DeviceFunction:
             )
         ver = version or self._version or _default_version_for_arch(arch)
         definition = self.function()  # trace (cached); populates _extern_refs
+        _assert_distinct_signatures(self._extern_refs)
         directives: list[Any] = [
             ref.extern_declaration() for ref in self._extern_refs
         ]
@@ -521,6 +522,30 @@ class DeviceFunction:
             _ensure_parent_dir(header)
             with open(header, "w") as f:
                 f.write(self.cuda_declaration())
+
+
+def _assert_distinct_signatures(refs: Iterable[DeviceFunction]) -> None:
+    """Reject references that share a name but disagree on the signature.
+
+    The module would then carry two contradictory ``.extern .func``
+    declarations for one symbol, and the failure would surface much later —
+    inside ptxas, with no pointer back to the Python code. Same-name
+    same-signature duplicates are legal PTX and allowed.
+    """
+    seen: dict[str, tuple[tuple[Any, ...], Any]] = {}
+    for ref in refs:
+        sig = (tuple(ref._args), ref._return_type)
+        if ref._name in seen and seen[ref._name] != sig:
+            first_args, first_ret = seen[ref._name]
+            raise ValueError(
+                f"pyptx: two different device functions named {ref._name!r} "
+                f"are referenced with conflicting signatures: "
+                f"({', '.join(repr(a) for a in first_args)}) -> "
+                f"{first_ret!r} and "
+                f"({', '.join(repr(a) for a in sig[0])}) -> {sig[1]!r}. "
+                f"Rename one of them so the .extern declarations agree."
+            )
+        seen[ref._name] = sig
 
 
 def _ensure_parent_dir(path: str) -> None:

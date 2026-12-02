@@ -332,6 +332,24 @@ def _default_version_for_arch(arch: str) -> tuple[int, int]:
     return (8, 5)
 
 
+def _unresolved_externs(module: Module) -> tuple[str, ...]:
+    """Names the module declares ``.extern .func`` but never defines.
+
+    Such a module is not loadable: the definitions must be linked in first
+    (pyptx.linker). Used to fail launches with the missing names instead of
+    a cryptic ptxas / driver error.
+    """
+    declared: set[str] = set()
+    defined: set[str] = set()
+    for d in module.directives:
+        if isinstance(d, Function):
+            if d.linking is LinkingDirective.EXTERN and not d.body:
+                declared.add(d.name)
+            else:
+                defined.add(d.name)
+    return tuple(sorted(declared - defined))
+
+
 class Kernel:
     """A traced PTX kernel. Wraps a Python function that uses ptx.* calls."""
 
@@ -759,6 +777,9 @@ class Kernel:
                 device_functions = tuple(dict.fromkeys(
                     getattr(ctx, "device_functions", ()) or (),
                 ))
+                from pyptx.device_function import _assert_distinct_signatures
+
+                _assert_distinct_signatures(device_functions)
                 break
 
         # Build module directives: optionally prepend extern .shared
@@ -1115,6 +1136,22 @@ class Kernel:
             # the kernel body (A.shape[1] works at trace time).
             module = self._trace(_shape_env=shape_env, **template_kwargs)
             ptx_source = self._emit_optimized(module)
+            # A module that only *references* device functions cannot be
+            # whole-program compiled or loaded: the definitions are missing
+            # by design. Name them here rather than letting a cryptic
+            # ptxas / driver error surface from deep inside the runtime.
+            unresolved = _unresolved_externs(module)
+            if unresolved:
+                raise RuntimeError(
+                    f"pyptx: kernel {self._fn.__name__!r} references device "
+                    f"function(s) {', '.join(repr(n) for n in unresolved)} "
+                    f"whose definitions are not in its module. Link caller "
+                    f"and definitions first — cubin = "
+                    f"pyptx.linker.link([kernel.ptx(...), *definition_"
+                    f"modules], arch=...) — and load the result with "
+                    f"cuModuleLoadData yourself; the jax/torch launch paths "
+                    f"do not support linked images yet."
+                )
             grid_tuple = self._resolve_grid(shape_env)
 
             # TMA tensors the body called `.tma_desc()` on, in order.

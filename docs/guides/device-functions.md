@@ -134,6 +134,19 @@ cubin = link([
 ])
 ```
 
+**Linking needs no GPU.** `link()` goes through `libnvJitLink` (CUDA
+toolkit 12+, or the `nvidia-nvjitlink` pip wheel) and requires no CUDA
+context and no visible device — pass `arch=` explicitly and link on a
+build box or in CI, then load and launch the cubin wherever the GPU is.
+Without `arch=`, the architecture is detected from CUDA device 0 when one
+is visible, and linking fails with a request to pass `arch=` otherwise.
+The library must be at least as new as the PTX it is handed (it carries
+its own ptxas): a CUDA 12.0 `libnvJitLink` cannot assemble PTX ISA 8.7
+for sm_120, so pin the wheel to a toolkit minor that knows your target.
+Failures carry the nvJitLink log: a missing definition is reported by
+name (`Undefined reference to 'add_one'`), as are duplicate definitions
+and architecture mismatches.
+
 **From CUDA C++.** Write the definition against the generated header and
 compile it to a cubin; the bytes link the same way:
 
@@ -144,6 +157,22 @@ nvcc -arch=sm_120 -rdc=true -cubin def.cu -o def.cubin
 ```python
 cubin = link([call_add_one.ptx(), open("def.cubin", "rb").read()])
 ```
+
+A **relocatable object** from `nvcc -dc` works too, passed as a
+`(data, kind)` pair — device code objects and cubins share the ELF magic,
+so the kind must be stated:
+
+```bash
+nvcc -arch=sm_120 -rdc=true -dc def.cu -o def.o
+```
+
+```python
+cubin = link([call_add_one.ptx(), (open("def.o", "rb").read(), "object")])
+```
+
+Accepted kinds are `"ptx"`, `"cubin"`, `"object"`, `"fatbin"`, `"ltoir"`
+and `"library"`; plain `str` inputs are PTX and plain `bytes` are assumed
+cubins.
 
 The two sources mix freely — a kernel can reference one device function
 exported from pyptx and another written in CUDA C++.
@@ -291,6 +320,16 @@ Three NVCC behaviors surprise people.
   version (e.g. `nvidia-cuda-runtime==13.3.*`), or pass `-cudadevrt=none`
   at device-link time when your device code does not use CUDA Dynamic
   Parallelism.
+- **Static shared memory is module-private under separate compilation.**
+  A `__shared__` variable in a separately compiled device function gets
+  its own copy: two modules declaring the same-named static `.shared`
+  end up with two distinct buffers, and a device function cannot reach
+  the kernel's static shared memory by redeclaring the same name. To
+  share a buffer across separately compiled code, use extern shared —
+  the kernel side with `@kernel(extern_smem=...)` (`.extern .shared`,
+  backed by dynamic shared memory at launch) and `extern __shared__`
+  in the CUDA C++ definition. pyptx device functions have no
+  shared-memory API, so this only arises for C++ definitions.
 
 ## Limitations
 
@@ -310,7 +349,9 @@ Not supported:
 - **jax/torch launch paths** — kernels that reference device functions
   must be linked before loading (`pyptx.linker` or `nvcc -dlink`); the
   higher-level launchers compile whole-program shims and cannot link yet.
-  Kernels that don't call device functions are unaffected.
+  Kernels that don't call device functions are unaffected. Calling such a
+  kernel fails fast with the unresolved names (e.g. ``kernel 'x' references
+  device function(s) 'add_one' ...``) rather than a cryptic driver error.
 
 ## Reference
 
