@@ -74,13 +74,16 @@ BM, BN, BK = 16, 8, 64  # one m16n8k64 mma; K = 4 blocks x 16
 # ---------------------------------------------------------------------------
 
 def _e2m1_table() -> np.ndarray:
-    """16 e2m1 values by code point: 1 sign, 2 exp (bias 1), 1 mantissa."""
+    """16 e2m1 values by code point: 1 sign, 2 exp (bias 1), 1 mantissa.
+
+    Subnormals are m/2 (0.5): m * 2^(1 - bias - mantissa_bits).
+    """
     t = np.zeros(16, np.float64)
     for code in range(16):
         s = -1.0 if code & 0x8 else 1.0
         e = (code >> 1) & 0x3
         m = code & 0x1
-        t[code] = s * ((m / 2.0) * 2.0 ** -1 if e == 0
+        t[code] = s * ((m / 2.0) if e == 0
                        else (1.0 + m / 2.0) * 2.0 ** (e - 1))
     return t
 

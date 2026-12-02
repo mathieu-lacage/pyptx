@@ -115,6 +115,7 @@ def _require_gpu():
 @pytest.mark.parametrize("seed", [0, 1, 2])
 def test_gpu_nvfp4_tile_gemm_matches_reference(seed):
     jnp = _require_gpu()
+    import jax  # importorskip in _require_gpu guarantees this works
     k = nvfp4_gemm.build_nvfp4_tile_gemm()
     A_p, B_p, SFA, SFB_T, C = nvfp4_gemm.make_case(seed)
 

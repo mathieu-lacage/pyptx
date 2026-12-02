@@ -30,14 +30,17 @@ from pyptx.types import b8, b16, b32, b64, e2m1, e2m1x2, e4m3, e4m3x2, f16x2, f3
 # ---------------------------------------------------------------------------
 
 def _build_e2m1_table() -> np.ndarray:
-    """16 e2m1 values: 1 sign bit, 2 exponent, 1 mantissa (bias 1)."""
+    """16 e2m1 values: 1 sign bit, 2 exponent, 1 mantissa (bias 1).
+
+    Subnormals are m/2 (0.5): m * 2^(1 - bias - mantissa_bits).
+    """
     t = np.zeros(16, np.float64)
     for code in range(16):
         s = -1.0 if code & 0x8 else 1.0
         e = (code >> 1) & 0x3
         m = code & 0x1
         if e == 0:
-            t[code] = s * (m / 2.0) * 2.0 ** -1  # subnormal: m/2 * 2^0
+            t[code] = s * (m / 2.0)  # subnormal: m * 2^(1-1) / 2^1
         else:
             t[code] = s * (1.0 + m / 2.0) * 2.0 ** (e - 1)
     return t
@@ -86,7 +89,10 @@ _ENC_UE4M3 = {round(v, 6): i for i, v in enumerate(UE4M3) if not np.isnan(v)}
 
 
 def enc_e2m1(v: float) -> int:
-    return _ENC_E2M1[round(float(v), 6)]
+    v = float(v)
+    if v == 0.0:  # ±0.0 collapse to one dict key; keep the sign
+        return 8 if np.signbit(v) else 0
+    return _ENC_E2M1[round(v, 6)]
 
 
 def enc_ue4m3(v: float) -> int:
@@ -106,14 +112,24 @@ def _enc_by_table(table: np.ndarray, v: float, max_code: int, nan_code: int) -> 
     if v < -table[max_code]:
         return max_code | 0b1000_0000 if len(table) > 128 else max_code | 0b1000
     if v == 0.0:
-        return (nan_code & 0x80) if np.signbit(v) else 0  # sign-preserving zero
-    dists = np.abs(table.astype(np.float64) - v)
+        # Sign-preserving zero: the negative-zero code is the first
+        # code of the negative half (8 for e2m1, 0x80 for e4m3).
+        return len(table) // 2 if np.signbit(v) else 0
+    # NaN table entries (e4m3 0x7F/0xFF) must not poison the search:
+    # ndarray.min() propagates NaN, which would empty `tied`.
+    dists = np.abs(np.where(np.isnan(table), np.inf, table.astype(np.float64)) - v)
     dmin = dists.min()
     tied = [c for c in range(len(table)) if dists[c] <= dmin + 1e-12]
-    for c in tied:
-        if c & 1 == 0:  # even mantissa bit
-            return c
-    return tied[0]
+    c = tied[0]
+    for t in tied:
+        if t & 1 == 0:  # even mantissa bit wins ties
+            c = t
+            break
+    if table[c] == 0.0:
+        # RN underflow (and zero-vs-zero ties) preserves the sign:
+        # -tiny rounds to -0, never +0.
+        return len(table) // 2 if np.signbit(v) else 0
+    return c
 
 
 def _f32(v: float) -> float:
@@ -584,6 +600,15 @@ def test_smem_kernel_emits_ldmatrix_and_mma():
     assert "st.shared.v4.u32" in text
 
 
+def test_e2m1_table_pins_known_values():
+    """Subnormals are 0.5 — a wrong bias here is self-consistent in every
+    local roundtrip and only the GPU random test could catch it."""
+    np.testing.assert_array_equal(
+        E2M1[:8], [0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0])
+    np.testing.assert_array_equal(
+        E2M1[8:], [-0.0, -0.5, -1.0, -1.5, -2.0, -3.0, -4.0, -6.0])
+
+
 def test_fragment_packers_round_trip_through_layouts():
     """The packers must place every matrix element in exactly one
     (lane, reg, nibble) slot — unpacking through the layout formulas
@@ -753,7 +778,7 @@ def test_gpu_cvt_sweep_all_code_points():
         a, b = float(E4M3[2 * k]), float(E4M3[2 * k + 1])
         skip = np.isnan(a) or np.isnan(b)
         add(a, b, None if skip else (enc_e2m1_rn(b), enc_e2m1_rn(a)),
-            (2 * k, 2 * k + 1))
+            (2 * k + 1, 2 * k))  # low half = b, high half = a
     # Saturation beyond +/-6 (e2m1) and +/-448 (e4m3), and rn ties.
     add(7.3, -7.3, (enc_e2m1_rn(-7.3), enc_e2m1_rn(7.3)),
         (enc_e4m3_rn(-7.3), enc_e4m3_rn(7.3)))
@@ -782,10 +807,8 @@ def test_gpu_ldmatrix_feeds_mma_from_smem():
     A_enc, B_enc, SFA, SFB = _random_case(seed=23)
     tile = np.zeros((16, 32), np.uint8)
     for r in range(16):
-        for cb in range(32):  # byte cb holds e2m1 cols 8*cb .. 8*cb+7
-            v = 0
-            for j in range(8):
-                v |= int(A_enc[r, 8 * cb + j]) << (4 * j)
+        for cb in range(32):  # byte cb holds e2m1 cols 2*cb (low) and 2*cb+1
+            v = int(A_enc[r, 2 * cb]) | (int(A_enc[r, 2 * cb + 1]) << 4)
             tile[r, cb] = v
     sfa, sfb = pack_scale_metadata(SFA, SFB)
     d = nvfp4_mma_smem_kernel(

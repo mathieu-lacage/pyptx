@@ -308,7 +308,10 @@ class TestPtxas:
         text = _emit_ptx(_kernel("mxf4nvf4", scale_vec=4, dtype_scale=ue4m3))
         p = _run_ptxas(text, "sm_120")
         assert p.returncode != 0
-        assert "mma.sync" in p.stderr.decode()
+        # ptxas may reject at the .target level (family mismatch) before
+        # it ever parses the instruction — either message is a rejection.
+        err = p.stderr.decode()
+        assert "mma.sync" in err or "cannot be compiled" in err, err
 
     def test_mx_forms_assemble_on_sm_120a(self):
         for kind, sv, da, db, ds in (
