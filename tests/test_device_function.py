@@ -1,0 +1,392 @@
+"""Tests for @pyptx.device_function.
+
+Covers the three layers of the device-functions plan:
+
+- P1: tracing (definition structure, return plumbing, validation)
+- P2 Mode B: intra-module call-site emission inside @kernel modules
+- P3 Mode A: standalone PTX export + extern "C" header generation
+
+GPU tests (ptxas assembly, driver-JIT launch) skip automatically when the
+toolchain / device is unavailable.
+"""
+
+import ctypes
+import shutil
+
+import pytest
+
+from pyptx import device_function, kernel, ptx, reg
+from pyptx._trace import trace_scope
+from pyptx.device_function import DeviceFunction
+from pyptx.emitter import emit
+from pyptx.ir.nodes import Function, Instruction
+from pyptx.ir.types import LinkingDirective
+from pyptx.parser import parse
+from pyptx.types import f32, u32, u64
+
+
+@device_function(args=(u32,), return_type=u32)
+def add_one(x):
+    r = reg.scalar(u32)
+    ptx.add(u32, r, x, 1)
+    return r
+
+
+@device_function(args=(u32, u32), return_type=None)
+def add_two_void(a, b):
+    r = reg.scalar(u32)
+    ptx.add(u32, r, a, b)
+    return None
+
+
+# ---------------------------------------------------------------------------
+# P1: definition tracing
+# ---------------------------------------------------------------------------
+
+
+class TestDefinition:
+    def test_function_node_structure(self):
+        func = add_one.function()
+        assert isinstance(func, Function)
+        assert not func.is_entry
+        assert func.name == "add_one"
+        assert func.linking is LinkingDirective.VISIBLE
+        assert [p.name for p in func.params] == ["add_one_param_0"]
+        assert func.return_params is not None
+        assert [p.name for p in func.return_params] == ["add_one_retval0"]
+        opcodes = [s.opcode for s in func.body if isinstance(s, Instruction)]
+        assert opcodes == ["ld", "add", "st", "ret"]
+
+    def test_void_function_has_no_return_params(self):
+        func = add_two_void.function()
+        assert func.return_params is None
+        opcodes = [s.opcode for s in func.body if isinstance(s, Instruction)]
+        assert opcodes == ["ld", "ld", "add", "ret"]
+
+    def test_function_cached(self):
+        assert add_one.function() is add_one.function()
+
+    def test_standalone_module_golden(self):
+        text = add_one.ptx(arch="sm_90")
+        assert text == (
+            ".version 8.5\n"
+            ".target sm_90\n"
+            ".address_size 64\n"
+            "\n"
+            ".visible .func (.param .b32 add_one_retval0) add_one(\n"
+            "\t.param .b32 add_one_param_0\n"
+            ")\n"
+            "{\n"
+            "\t.reg .u32 %r0;\n"
+            "\t.reg .u32 %r1;\n"
+            "\tld.param.u32 %r0, [add_one_param_0];\n"
+            "\tadd.u32 %r1, %r0, 1;\n"
+            "\tst.param.u32 [add_one_retval0], %r1;\n"
+            "\tret;\n"
+            "}\n"
+        )
+
+    def test_module_roundtrip(self):
+        text = add_one.ptx(arch="sm_90")
+        assert emit(parse(text)) == text
+
+    def test_arch_required_for_module(self):
+        @device_function(args=(u32,), return_type=u32)
+        def needs_arch(x):
+            r = reg.scalar(u32)
+            ptx.add(u32, r, x, 1)
+            return r
+
+        with pytest.raises(ValueError, match="no target arch"):
+            needs_arch.module()
+        assert needs_arch.ptx(arch="sm_120").startswith(".version")
+
+
+# ---------------------------------------------------------------------------
+# P2 (Mode B): call-site emission in kernel modules
+# ---------------------------------------------------------------------------
+
+
+@kernel(
+    raw_params=(("u64.ptr.global.palign1", "out"),),
+    block=(256, 1, 1),
+    arch="sm_90",
+)
+def call_add_one(out):
+    rd = reg.scalar(u64)
+    ptx.inst.ld.param.u64(rd, ptx.addr("out"))
+    g = reg.scalar(u64)
+    ptx.inst.cvta.to.global_.u64(g, rd)
+    tid = reg.from_(ptx.special.tid.x(), u32)
+    y = add_one(tid)
+    z = add_one(y)
+    off = reg.scalar(u64)
+    ptx.inst.mul.wide.u32(off, tid, 4)
+    addr = reg.scalar(u64)
+    ptx.add(u64, addr, g, off)
+    ptx.inst.st.global_.u32(ptx.addr(addr), z)
+    ptx.ret()
+
+
+class TestCallSite:
+    def test_module_contains_func_and_entry(self):
+        mod = call_add_one.module()
+        funcs = [d for d in mod.directives if isinstance(d, Function)]
+        assert len(funcs) == 2
+        # .func definitions come first, .entry last.
+        assert funcs[0].name == "add_one" and not funcs[0].is_entry
+        assert funcs[1].name == "call_add_one" and funcs[1].is_entry
+
+    def test_callseq_golden(self):
+        text = emit(call_add_one.module())
+        first_callseq = (
+            "\t{\n"
+            "\t\t.param .b32 param0;\n"
+            "\t\tst.param.u32 [param0], %r0;\n"
+            "\t\t.param .b32 retval0;\n"
+            "\t\tcall.uni (retval0), add_one, (param0);\n"
+            "\t\tld.param.u32 %r1, [retval0];\n"
+            "\t}\n"
+        )
+        assert first_callseq in text
+        # Two calls; block-local param names are reused across callseq
+        # blocks (matching NVCC), with the second call fed by the first
+        # call's result register.
+        assert text.count("call.uni (retval0), add_one, (param0);") == 2
+        assert "\t\tst.param.u32 [param0], %r1;" in text
+
+    def test_module_roundtrip(self):
+        text = emit(call_add_one.module())
+        assert emit(parse(text)) == text
+
+    def test_device_function_reused_across_kernels(self):
+        # Tracing a second kernel must not duplicate or mutate the cached
+        # .func definition.
+        func_before = add_one.function()
+
+        @kernel(
+            raw_params=(("u64.ptr.global.palign1", "out"),),
+            block=(64, 1, 1),
+            arch="sm_90",
+        )
+        def another(out):
+            tid = reg.from_(ptx.special.tid.x(), u32)
+            y = add_one(tid)
+            ptx.ret()
+
+        mod = another.module()
+        funcs = [d for d in mod.directives if isinstance(d, Function)]
+        assert len(funcs) == 2
+        assert funcs[0] is func_before
+
+
+# ---------------------------------------------------------------------------
+# Validation
+# ---------------------------------------------------------------------------
+
+
+class TestValidation:
+    def test_arg_count_mismatch_decorator(self):
+        with pytest.raises(TypeError, match="arg type"):
+            @device_function(args=(u32, u32), return_type=u32)
+            def bad(x):
+                return x
+
+    def test_arg_count_mismatch_call(self):
+        @device_function(args=(u32,), return_type=u32)
+        def one(x):
+            r = reg.scalar(u32)
+            ptx.add(u32, r, x, 1)
+            return r
+
+        with pytest.raises(TypeError, match="takes 1 argument"):
+            with trace_scope():
+                one()
+
+    def test_non_reg_argument(self):
+        @device_function(args=(u32,), return_type=u32)
+        def one(x):
+            r = reg.scalar(u32)
+            ptx.add(u32, r, x, 1)
+            return r
+
+        with pytest.raises(TypeError, match="must.*be a register"):
+            with trace_scope():
+                one(42)
+
+    def test_width_mismatch(self):
+        @device_function(args=(u32,), return_type=u32)
+        def one(x):
+            r = reg.scalar(u32)
+            ptx.add(u32, r, x, 1)
+            return r
+
+        with pytest.raises(TypeError, match="64-bit register"):
+            with trace_scope():
+                wrong = reg.scalar(u64)
+                one(wrong)
+
+    def test_bad_return_value(self):
+        @device_function(args=(u32,), return_type=u32)
+        def bad(x):
+            r = reg.scalar(u32)
+            ptx.add(u32, r, x, 1)
+            return 7
+
+        with pytest.raises(TypeError, match="return_type=u32.*returned"):
+            bad.function()
+
+    def test_pred_param_rejected(self):
+        from pyptx.types import pred
+
+        with pytest.raises(TypeError, match="pred"):
+            DeviceFunction(lambda p: None, (pred,), None)
+
+    def test_keyword_only_params_rejected(self):
+        with pytest.raises(TypeError, match="keyword-only"):
+            @device_function(args=(u32,), return_type=None)
+            def bad(x, *, flag=1):
+                ptx.ret()
+
+    def test_device_to_device_call_rejected(self):
+        @device_function(args=(u32,), return_type=u32)
+        def inner_fn(x):
+            r = reg.scalar(u32)
+            ptx.add(u32, r, x, 1)
+            return r
+
+        @device_function(args=(u32,), return_type=u32)
+        def outer_fn(x):
+            return inner_fn(x)
+
+        with pytest.raises(NotImplementedError, match="another device function"):
+            outer_fn.function()
+
+
+# ---------------------------------------------------------------------------
+# P3 (Mode A): export
+# ---------------------------------------------------------------------------
+
+
+class TestExport:
+    def test_export_writes_files(self, tmp_path):
+        ptx_path = tmp_path / "build" / "add_one.ptx"
+        header_path = tmp_path / "build" / "add_one.cuh"
+        add_one.export(path=str(ptx_path), header=str(header_path), arch="sm_120")
+
+        ptx_text = ptx_path.read_text()
+        assert ptx_text.startswith(".version 8.7\n.target sm_120")
+        assert ".visible .func (.param .b32 add_one_retval0) add_one(" in ptx_text
+
+        header = header_path.read_text()
+        assert '#pragma once' in header
+        assert 'extern "C" __device__' in header
+        assert "unsigned int add_one(unsigned int x);" in header
+
+    def test_unsupported_cpp_type(self):
+        from pyptx.types import bf16
+
+        @device_function(args=(bf16,), return_type=None)
+        def weird(x):
+            ptx.ret()
+
+        with pytest.raises(TypeError, match=r"no C\+\+ scalar mapping"):
+            weird.cuda_declaration()
+
+
+# ---------------------------------------------------------------------------
+# Toolchain-gated tests
+# ---------------------------------------------------------------------------
+
+_ptxas = shutil.which("ptxas")
+
+
+@pytest.mark.skipif(_ptxas is None, reason="ptxas not in PATH")
+class TestPtxas:
+    def test_device_function_module_assembles(self, tmp_path):
+        import subprocess
+
+        path = tmp_path / "df.ptx"
+        add_one.export(path=str(path), arch="sm_90")
+        out = tmp_path / "df.cubin"
+        result = subprocess.run(
+            [_ptxas, "-arch=sm_90", "-o", str(out), str(path)],
+            capture_output=True,
+            text=True,
+        )
+        assert result.returncode == 0, result.stderr
+
+    def test_kernel_module_with_calls_assembles(self, tmp_path):
+        import subprocess
+
+        text = emit(call_add_one.module())
+        path = tmp_path / "k.ptx"
+        path.write_text(text)
+        out = tmp_path / "k.cubin"
+        result = subprocess.run(
+            [_ptxas, "-arch=sm_90", "-o", str(out), str(path)],
+            capture_output=True,
+            text=True,
+        )
+        assert result.returncode == 0, result.stderr
+
+
+def _gpu_available() -> bool:
+    """True when a CUDA driver context can be created (no third-party deps)."""
+    try:
+        libcuda = ctypes.CDLL("libcuda.so.1")
+    except OSError:
+        return False
+    try:
+        if libcuda.cuInit(0) != 0:
+            return False
+        dev = ctypes.c_int()
+        if libcuda.cuDeviceGet(ctypes.byref(dev), 0) != 0:
+            return False
+        return True
+    except Exception:
+        return False
+
+
+@pytest.mark.skipif(not _gpu_available(), reason="no CUDA device visible")
+class TestDriverExecution:
+    """Mode B end-to-end: JIT the kernel module and launch it on the GPU.
+
+    Uses only the CUDA driver API via ctypes — the same path pyptx's runtime
+    uses (cuModuleLoadData), without jax/cuda-python dependencies.
+    """
+
+    def test_kernel_calling_device_function(self):
+        libcuda = ctypes.CDLL("libcuda.so.1")
+        assert libcuda.cuInit(0) == 0
+        dev = ctypes.c_int()
+        assert libcuda.cuDeviceGet(ctypes.byref(dev), 0) == 0
+        ctx = ctypes.c_void_p()
+        # cuCtxCreate_v4 misbehaves via ctypes on some drivers; the primary
+        # context is what pyptx's runtime uses anyway.
+        assert libcuda.cuDevicePrimaryCtxRetain(ctypes.byref(ctx), dev) == 0
+        assert libcuda.cuCtxSetCurrent(ctx) == 0
+
+        text = emit(call_add_one.module())
+        mod = ctypes.c_void_p()
+        assert libcuda.cuModuleLoadData(ctypes.byref(mod), text.encode()) == 0, (
+            "driver JIT rejected the module"
+        )
+        fn = ctypes.c_void_p()
+        assert libcuda.cuModuleGetFunction(ctypes.byref(fn), mod, b"call_add_one") == 0
+
+        N = 256
+        hmem = (ctypes.c_uint * N)()
+        dmem = ctypes.c_void_p()
+        assert libcuda.cuMemAlloc_v2(ctypes.byref(dmem), N * 4) == 0
+
+        argptr = ctypes.c_void_p(dmem.value or 0)
+        args = (ctypes.c_void_p * 1)(ctypes.cast(ctypes.byref(argptr), ctypes.c_void_p))
+        assert libcuda.cuLaunchKernel(
+            fn, 1, 1, 1, 256, 1, 1, 0, None, args, None
+        ) == 0
+        assert libcuda.cuCtxSynchronize() == 0
+        assert libcuda.cuMemcpyDtoH_v2(ctypes.byref(hmem), dmem, N * 4) == 0
+
+        mismatches = [i for i in range(N) if hmem[i] != (i + 2) & 0xFFFFFFFF]
+        assert not mismatches, f"mismatched lanes: {mismatches[:5]}"

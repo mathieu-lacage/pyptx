@@ -1,0 +1,479 @@
+"""Device functions: Python-defined PTX ``.func`` definitions.
+
+A :func:`device_function`-decorated Python function is traced once into an
+``ir.nodes.Function`` with ``is_entry=False`` — a ``.visible .func`` in PTX.
+The returned object can be used in two ways:
+
+- **Mode B — intra-module calls (no external toolchain).** Call the object
+  inside a ``@kernel`` body. The call emits an ABI-conformant PTX call site
+  (``call.uni`` inside a callseq block) and the device function's definition
+  is appended to the kernel's module, so a single ``.ptx`` contains the
+  ``.entry`` and every ``.func`` it calls. The existing driver-JIT runtime
+  path (``cuModuleLoadData``) works unchanged.
+
+- **Mode A — CUDA C++ interop (nvcc device linking).** Export the function
+  as a standalone PTX module plus an ``extern "C"`` declaration header, then
+  compile with ``nvcc --device-c`` and device-link with the caller's
+  ``.cu`` translation unit.
+
+Example:
+
+```python
+from pyptx import device_function, reg, ptx
+from pyptx.types import u32
+
+
+@device_function(args=(u32,), return_type=u32)
+def add_one(x):
+    r = reg.scalar(u32)
+    ptx.add(u32, r, x, 1)
+    return r
+```
+
+The emitted PTX conventions match what NVCC itself produces (verified
+against CUDA 13.3 / sm_120):
+
+- Device-function parameters are declared as untyped ``.param .bN`` slots;
+  the access width in ``ld.param`` / ``st.param`` carries the interpretation.
+- The return value goes through a leading ``(.param .bN <fn>_retval0)``
+  group, written with ``st.param`` before ``ret``.
+- A call site is a ``{ ... }`` block of local ``.param`` declarations with
+  ``st.param`` marshalling, ``call.uni (retval0), name, (param0, ...);`` and
+  ``ld.param`` for the result. Block-local names may repeat across callseq
+  blocks (NVCC does the same).
+"""
+
+from __future__ import annotations
+
+import functools
+import inspect
+import os
+from typing import Any, Callable
+
+from pyptx._trace import get_ctx, trace_scope
+from pyptx.ir.nodes import (
+    AddressOperand,
+    AddressSize,
+    Block,
+    FormattingInfo,
+    Function,
+    Instruction,
+    LabelOperand,
+    Module,
+    Param,
+    ParenthesizedOperand,
+    RegisterOperand,
+    Statement,
+    Target,
+    VarDecl,
+    Version,
+)
+from pyptx.ir.types import LinkingDirective, ScalarType, StateSpace
+from pyptx.types import PtxType, pred as pred_type
+
+# Untyped scalar used for .param slot declarations, keyed by bit width.
+# Matches NVCC: a `unsigned int` device-function param is `.param .b32`.
+_PARAM_WIDTH_TO_UNTYPED = {8: ".b8", 16: ".b16", 32: ".b32", 64: ".b64"}
+
+# C++ scalar spellings for generated extern "C" declarations.
+_CPP_TYPE_MAP = {
+    "u32": "unsigned int",
+    "s32": "int",
+    "u64": "unsigned long long",
+    "s64": "long long",
+    "f32": "float",
+    "f64": "double",
+}
+
+
+def _untyped_param_type(dtype: PtxType) -> ScalarType:
+    """Map a PtxType to the untyped ``.bN`` ScalarType used for param slots."""
+    if dtype.name == "pred":
+        raise TypeError(
+            "pyptx: pred device-function parameters/returns are not supported "
+            "yet; track the device-functions plan (P4) for predicate ABI work"
+        )
+    untyped = _PARAM_WIDTH_TO_UNTYPED.get(dtype.bits)
+    if untyped is None:
+        raise TypeError(
+            f"pyptx: device-function type {dtype.name} ({dtype.bits}-bit) is not "
+            f"a supported parameter width (8/16/32/64)"
+        )
+    return ScalarType.from_ptx(untyped)
+
+
+class DeviceFunction:
+    """A traced PTX device function. Create with :func:`device_function`."""
+
+    def __init__(
+        self,
+        fn: Callable,
+        args: tuple[PtxType, ...],
+        return_type: PtxType | None,
+        arch: str | None = None,
+        version: tuple[int, int] | None = None,
+    ) -> None:
+        self._fn = fn
+        self._name = fn.__name__
+        self._args = tuple(args)
+        self._return_type = return_type
+        self._arch = arch
+        self._version = version
+        self._signature = inspect.signature(fn)
+        self._positional_names: tuple[str, ...] = tuple(
+            name
+            for name, p in self._signature.parameters.items()
+            if p.kind
+            in (
+                inspect.Parameter.POSITIONAL_ONLY,
+                inspect.Parameter.POSITIONAL_OR_KEYWORD,
+            )
+        )
+
+        if len(self._positional_names) != len(self._args):
+            raise TypeError(
+                f"pyptx: device function {self._name!r} declares {len(self._args)} "
+                f"arg type(s) but its Python signature has "
+                f"{len(self._positional_names)} positional parameter(s)"
+            )
+        for a in self._args:
+            if not isinstance(a, PtxType):
+                raise TypeError(
+                    f"pyptx: device_function args must be pyptx.types scalar "
+                    f"types, got {a!r}"
+                )
+            _untyped_param_type(a)  # fail fast on unsupported widths / pred
+        if return_type is not None:
+            if not isinstance(return_type, PtxType):
+                raise TypeError(
+                    f"pyptx: device_function return_type must be a pyptx.types "
+                    f"scalar type or None, got {return_type!r}"
+                )
+            _untyped_param_type(return_type)
+        # Device functions are traced exactly once, so keyword-only "template"
+        # parameters make no sense here (unlike @kernel).
+        for p in self._signature.parameters.values():
+            if p.kind is inspect.Parameter.KEYWORD_ONLY:
+                raise TypeError(
+                    f"pyptx: device function {self._name!r} must not have "
+                    f"keyword-only parameters; device functions are traced "
+                    f"once and do not specialize"
+                )
+
+        self._cached: Function | None = None
+        functools.update_wrapper(self, fn)
+
+    def __repr__(self) -> str:
+        args = ", ".join(a.name for a in self._args)
+        ret = self._return_type.name if self._return_type is not None else "void"
+        return f"DeviceFunction({self._name}({args}) -> {ret})"
+
+    # -- Mode B: call-site emission ----------------------------------------
+
+    def __call__(self, *args: Any) -> Reg | None:
+        """Call this device function inside a ``@kernel`` trace.
+
+        Emits a callseq block and returns the result register (``None`` for
+        void functions). Arguments must be ``Reg`` objects whose widths match
+        the declared parameter types.
+        """
+        from pyptx.reg import scalar as reg_scalar
+
+        ctx = get_ctx()
+        kind = getattr(ctx, "trace_kind", "kernel")
+        if kind == "device_function":
+            raise NotImplementedError(
+                f"pyptx: calling device function {self._name!r} from another "
+                f"device function is not supported yet"
+            )
+
+        if len(args) != len(self._args):
+            raise TypeError(
+                f"pyptx: device function {self._name!r} takes {len(self._args)} "
+                f"argument(s), got {len(args)}"
+            )
+
+        # Record usage so Kernel._trace appends the .func to the module.
+        recorded = getattr(ctx, "device_functions", None)
+        if recorded is None:
+            recorded = []
+            ctx.device_functions = recorded  # type: ignore[attr-defined]
+        if self not in recorded:
+            recorded.append(self)
+
+        inner = FormattingInfo(indent="\t\t")
+        statements: list[Statement] = []
+        call_param_names: list[str] = []
+        for i, (arg, dtype) in enumerate(zip(args, self._args)):
+            if not isinstance(arg, Reg):
+                raise TypeError(
+                    f"pyptx: device function {self._name!r} argument {i} must "
+                    f"be a register (Reg), got {arg!r}. Device functions take "
+                    f"registers, not Python values."
+                )
+            if arg.dtype.bits != dtype.bits:
+                raise TypeError(
+                    f"pyptx: device function {self._name!r} argument {i} expects "
+                    f"a {dtype.bits}-bit value ({dtype.name}), got {arg.dtype.bits}"
+                    f"-bit register {arg.name} ({arg.dtype.name})"
+                )
+            pname = f"param{i}"
+            call_param_names.append(pname)
+            statements.append(VarDecl(
+                state_space=StateSpace.PARAM,
+                type=_untyped_param_type(dtype),
+                name=pname,
+                formatting=inner,
+            ))
+            statements.append(Instruction(
+                opcode="st",
+                modifiers=(".param", dtype.ptx),
+                operands=(AddressOperand(base=pname), RegisterOperand(arg.name)),
+                formatting=inner,
+            ))
+
+        if self._return_type is not None:
+            statements.append(VarDecl(
+                state_space=StateSpace.PARAM,
+                type=_untyped_param_type(self._return_type),
+                name="retval0",
+                formatting=inner,
+            ))
+
+        statements.append(Instruction(
+            opcode="call",
+            modifiers=(".uni",),
+            operands=(
+                ParenthesizedOperand((RegisterOperand("retval0"),)),
+                LabelOperand(self._name),
+                ParenthesizedOperand(tuple(
+                    RegisterOperand(n) for n in call_param_names
+                )),
+            ),
+            formatting=inner,
+        ))
+
+        result: Reg | None = None
+        if self._return_type is not None:
+            result = reg_scalar(self._return_type)
+            statements.append(Instruction(
+                opcode="ld",
+                modifiers=(".param", self._return_type.ptx),
+                operands=(RegisterOperand(result.name), AddressOperand(base="retval0")),
+                formatting=inner,
+            ))
+
+        ctx.emit(Block(body=tuple(statements), formatting=FormattingInfo(indent="\t")))
+        return result
+
+    # -- Tracing -------------------------------------------------------------
+
+    def function(self) -> Function:
+        """Trace (once) and return the ``ir.nodes.Function``.
+
+        The node has ``is_entry=False`` and external (``.visible``) linkage.
+        The frozen result is cached and safe to share across modules.
+        """
+        if self._cached is not None:
+            return self._cached
+
+        from pyptx import reg
+
+        with trace_scope() as ctx:
+            ctx.trace_kind = "device_function"  # type: ignore[attr-defined]
+
+            params: list[Param] = []
+            bound: list[Reg] = []
+            for i, dtype in enumerate(self._args):
+                param_ir_name = f"{self._name}_param_{i}"
+                params.append(Param(
+                    state_space=StateSpace.PARAM,
+                    type=_untyped_param_type(dtype),
+                    name=param_ir_name,
+                ))
+                r = reg.scalar(dtype)
+                ctx.emit(Instruction(
+                    opcode="ld",
+                    modifiers=(".param", dtype.ptx),
+                    operands=(RegisterOperand(r.name), AddressOperand(base=param_ir_name)),
+                ))
+                bound.append(r)
+
+            result = self._fn(*bound)
+
+            return_params: tuple[Param, ...] | None = None
+            if self._return_type is not None:
+                if not isinstance(result, Reg):
+                    raise TypeError(
+                        f"pyptx: device function {self._name!r} declares "
+                        f"return_type={self._return_type.name} but its body "
+                        f"returned {result!r}; return the Reg holding the result"
+                    )
+                if result.dtype.bits != self._return_type.bits:
+                    raise TypeError(
+                        f"pyptx: device function {self._name!r} declares "
+                        f"return_type={self._return_type.name} "
+                        f"({self._return_type.bits}-bit) but returned a "
+                        f"{result.dtype.bits}-bit register {result.name} "
+                        f"({result.dtype.name})"
+                    )
+                retval_name = f"{self._name}_retval0"
+                return_params = (Param(
+                    state_space=StateSpace.PARAM,
+                    type=_untyped_param_type(self._return_type),
+                    name=retval_name,
+                ),)
+                ctx.emit(Instruction(
+                    opcode="st",
+                    modifiers=(".param", self._return_type.ptx),
+                    operands=(AddressOperand(base=retval_name), RegisterOperand(result.name)),
+                ))
+
+            ctx.emit(Instruction(opcode="ret"))
+            body = ctx.body()
+
+        self._cached = Function(
+            is_entry=False,
+            name=self._name,
+            params=tuple(params),
+            return_params=return_params,
+            body=body,
+            linking=LinkingDirective.VISIBLE,
+        )
+        return self._cached
+
+    # -- Mode A: export ------------------------------------------------------
+
+    def module(
+        self,
+        *,
+        arch: str | None = None,
+        version: tuple[int, int] | None = None,
+    ) -> Module:
+        """Build a standalone PTX module containing this device function."""
+        from pyptx.kernel import _default_version_for_arch
+
+        arch = arch or self._arch
+        if arch is None:
+            raise ValueError(
+                f"pyptx: device function {self._name!r} has no target arch — "
+                f"pass arch=... to @device_function or to module()"
+            )
+        ver = version or self._version or _default_version_for_arch(arch)
+        return Module(
+            version=Version(ver[0], ver[1]),
+            target=Target((arch,)),
+            address_size=AddressSize(64),
+            directives=(self.function(),),
+        )
+
+    def ptx(
+        self,
+        *,
+        arch: str | None = None,
+        version: tuple[int, int] | None = None,
+    ) -> str:
+        """Emit the device function as standalone PTX text."""
+        from pyptx.emitter import emit
+
+        return emit(self.module(arch=arch, version=version))
+
+    def cuda_declaration(self) -> str:
+        """Generate the ``extern "C" __device__`` declaration for this function.
+
+        The declaration binds to the *unmangled* symbol (verified: NVCC keeps
+        ``extern "C" __device__`` functions unmangled in SASS while kernels
+        are C++-mangled), so it must stay ``extern "C"``.
+        """
+        def cpp_type(dtype: PtxType) -> str:
+            try:
+                return _CPP_TYPE_MAP[dtype.name]
+            except KeyError:
+                raise TypeError(
+                    f"pyptx: no C++ scalar mapping for device-function type "
+                    f"{dtype.name!r} (supported: {sorted(_CPP_TYPE_MAP)})"
+                ) from None
+
+        ret_cpp = cpp_type(self._return_type) if self._return_type is not None else "void"
+        param_list = ", ".join(
+            f"{cpp_type(dtype)} {name}"
+            for name, dtype in zip(self._positional_names, self._args)
+        )
+        return (
+            f"// Generated by pyptx from device function {self._name!r}.\n"
+            f"// Do not edit: must match the PTX ABI of {self._name}.ptx.\n"
+            f"#pragma once\n"
+            f"\n"
+            f'extern "C" __device__\n'
+            f"{ret_cpp} {self._name}({param_list});\n"
+        )
+
+    def export(
+        self,
+        *,
+        path: str | None = None,
+        header: str | None = None,
+        arch: str | None = None,
+        version: tuple[int, int] | None = None,
+    ) -> None:
+        """Export the device function as a PTX file and/or a CUDA header.
+
+        Args:
+            path: destination for the standalone ``.ptx`` module.
+            header: destination for the ``extern "C"`` ``.cuh`` declaration.
+            arch: target arch, e.g. ``"sm_120"`` (falls back to the
+                decorator's ``arch=``).
+            version: PTX ISA version override.
+        """
+        if path is not None:
+            text = self.ptx(arch=arch, version=version)
+            _ensure_parent_dir(path)
+            with open(path, "w") as f:
+                f.write(text)
+        if header is not None:
+            _ensure_parent_dir(header)
+            with open(header, "w") as f:
+                f.write(self.cuda_declaration())
+
+
+def _ensure_parent_dir(path: str) -> None:
+    parent = os.path.dirname(os.path.abspath(path))
+    if parent:
+        os.makedirs(parent, exist_ok=True)
+
+
+def device_function(
+    args: tuple[PtxType, ...],
+    return_type: PtxType | None = None,
+    *,
+    arch: str | None = None,
+    version: tuple[int, int] | None = None,
+) -> Callable[[Callable], DeviceFunction]:
+    """Decorate a Python function as a reusable PTX device function.
+
+    The body is written with the same explicit PTX DSL as kernels
+    (``ptx.*``, ``reg.*``). Parameters bind to registers loaded from the
+    declared scalar ``.param`` slots; the body returns the ``Reg`` holding
+    the result (or nothing for ``return_type=None``).
+
+    Args:
+        args: one scalar PtxType per positional parameter, in order.
+        return_type: scalar PtxType of the return value, or None for void.
+        arch: optional default target for Mode A export (e.g. "sm_120").
+        version: optional PTX ISA version override for Mode A export.
+
+    Example:
+
+        @device_function(args=(u32,), return_type=u32)
+        def add_one(x):
+            r = reg.scalar(u32)
+            ptx.add(u32, r, x, 1)
+            return r
+    """
+    def decorator(fn: Callable) -> DeviceFunction:
+        return DeviceFunction(fn, args, return_type, arch=arch, version=version)
+    return decorator
+
+
+# Imported late to keep the type annotation above readable.
+from pyptx.reg import Reg  # noqa: E402

@@ -751,6 +751,13 @@ class Kernel:
                     linking=LinkingDirective.VISIBLE,
                     directives=tuple(func_directives),
                 )
+
+                # Device functions called during this trace (Mode B): their
+                # .func definitions get appended to the module so the kernel
+                # and everything it calls ship in a single .ptx.
+                device_functions = tuple(dict.fromkeys(
+                    getattr(ctx, "device_functions", ()) or (),
+                ))
                 break
 
         # Build module directives: optionally prepend extern .shared
@@ -776,6 +783,10 @@ class Kernel:
                 alignment=128,
                 linking=LD.EXTERN,
             ))
+        # Device functions called by this kernel: .entry stays last so the
+        # module reads .func definitions first, then the entry point.
+        for df in device_functions:
+            module_directives.append(df.function())
         module_directives.append(func)
 
         module = Module(
