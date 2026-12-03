@@ -4,13 +4,6 @@
 
 Host-side codecs for the packed FP4/FP8 formats.
 
-Block-scaled ``mma.sync`` and the packed ``cvt`` forms move values in
-packed containers: eight e2m1 per ``.b32`` fragment register, two per
-``.b8``, four ue4m3 scale bytes per metadata ``.b32``. Host-side test
-data, reference models, and example feeds all need to convert between
-code points and values — this module is that codec. Pure Python, no
-dependencies; wrap the tables in ``numpy.asarray`` for vectorized use.
-
 The value tables are tuples indexed by code point, with ``math.nan``
 at the codes that do not encode a number (e4m3 ``0x7F``/``0xFF``,
 ue4m3 ``0x7F``).
@@ -65,7 +58,7 @@ If the argument is a tuple, the return value is the same object.
 
 - Kind: `attribute`
 
-- Value: `<built-in method index of tuple object at 0x7feeec7dfab0>`
+- Value: `<built-in method index of tuple object at 0x7fba5d7dfa00>`
 
 Return first index of value.
 
@@ -75,7 +68,7 @@ Raises ValueError if the value is not present.
 
 - Kind: `attribute`
 
-- Value: `<built-in method count of tuple object at 0x7feeec7dfab0>`
+- Value: `<built-in method count of tuple object at 0x7fba5d7dfa00>`
 
 Return number of occurrences of value.
 
@@ -100,7 +93,7 @@ If the argument is a tuple, the return value is the same object.
 
 - Kind: `attribute`
 
-- Value: `<built-in method index of tuple object at 0x562741cfd940>`
+- Value: `<built-in method index of tuple object at 0x5562ac422a30>`
 
 Return first index of value.
 
@@ -110,7 +103,7 @@ Raises ValueError if the value is not present.
 
 - Kind: `attribute`
 
-- Value: `<built-in method count of tuple object at 0x562741cfd940>`
+- Value: `<built-in method count of tuple object at 0x5562ac422a30>`
 
 Return number of occurrences of value.
 
@@ -135,7 +128,7 @@ If the argument is a tuple, the return value is the same object.
 
 - Kind: `attribute`
 
-- Value: `<built-in method index of tuple object at 0x562741cebf90>`
+- Value: `<built-in method index of tuple object at 0x5562ac453bc0>`
 
 Return first index of value.
 
@@ -145,7 +138,7 @@ Raises ValueError if the value is not present.
 
 - Kind: `attribute`
 
-- Value: `<built-in method count of tuple object at 0x562741cebf90>`
+- Value: `<built-in method count of tuple object at 0x5562ac453bc0>`
 
 Return number of occurrences of value.
 
