@@ -512,7 +512,7 @@ _register(
         description=(
             "Warp-scope matrix multiply-accumulate (Volta/Ampere). "
             "Block-scaled variants (.kind::mxf4nvf4 + .block_scale) are a "
-            "separate sm_120a overload with 8 operands."
+            "separate sm_120a/sm_121a overload with 8 operands."
         ),
         since_version=(6, 4),
     ),

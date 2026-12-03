@@ -8,7 +8,7 @@ time — a strict-mode error by default;
 
 The block-scaled ``mma.sync`` overload (kind::mxf4 / mxf4nvf4 /
 mxf8f6f4 + .block_scale) is the motivating case: 8 operands, arch
-sm_120a.
+sm_120a / sm_121a.
 """
 from __future__ import annotations
 
@@ -24,7 +24,7 @@ from pyptx.spec.validate import (
     target_supports_family_feature,
     validate_instruction,
 )
-from pyptx.types import e2m1, f32, ue4m3, ue8m0
+from pyptx.types import b32, e2m1, f32, ue4m3, ue8m0
 
 
 # ---------------------------------------------------------------------------
@@ -34,7 +34,7 @@ from pyptx.types import e2m1, f32, ue4m3, ue8m0
 def test_block_scale_mma_overload_is_registered():
     specs = get_specs("mma")
     assert len(specs) == 2  # classic base + block-scale overload
-    overload = [s for s in specs if s.arch == "sm_120a"]
+    overload = [s for s in specs if s.arch == ("sm_120a", "sm_121a")]
     assert len(overload) == 1
     ov = overload[0]
     assert ov.min_operands == 8 and ov.max_operands == 8
@@ -110,6 +110,24 @@ def test_family_feature_support_matrix():
     assert not target_supports_family_feature("sm_120a", "sm_120f", (8, 7))
 
 
+def test_block_scale_mma_spans_sm_121a():
+    # The GB10 (cc 12.1) exposes the same block-scaled tensor cores as
+    # sm_120a — ptxas 13.0+ assembles every form for sm_121a and the
+    # instructions execute with correct numerics on the hardware — so
+    # the overload spec lists both sm_12x family archs.
+    archs = ("sm_120a", "sm_121a")
+    assert target_supports_family_feature(archs, "sm_120a")
+    assert target_supports_family_feature(archs, "sm_121a")
+    # The f-family targets of either generation generalize too.
+    assert target_supports_family_feature(archs, "sm_120f", (8, 8))
+    assert target_supports_family_feature(archs, "sm_121f", (9, 0))
+    # Plain sm_120/sm_121 (and foreign families) still lack the feature.
+    assert not target_supports_family_feature(archs, "sm_120")
+    assert not target_supports_family_feature(archs, "sm_121")
+    assert not target_supports_family_feature(archs, "sm_100a")
+    assert not target_supports_family_feature(archs, "sm_90a")
+
+
 def test_multi_family_feature():
     # setmaxnreg spans sm_90a/sm_100a/sm_101a/sm_120a.
     archs = ("sm_90a", "sm_100a", "sm_101a", "sm_120a")
@@ -153,6 +171,41 @@ def test_family_match_is_silent():
     with _w.catch_warnings():
         _w.simplefilter("error", FamilyTargetWarning)
         k._trace()
+
+
+def _block_scale_kernel(arch: str):
+    @kernel(arch=arch, grid=(1, 1, 1), block=(32, 1, 1))
+    def k():
+        a = reg.array(b32, 4)
+        b = reg.array(b32, 2)
+        c = reg.array(f32, 4)
+        d = reg.array(f32, 4)
+        sfa = reg.scalar(b32)
+        sfb = reg.scalar(b32)
+        ptx.mma.sync_block_scale(
+            kind="mxf4nvf4", scale_vec=4, dtype_scale=ue4m3,
+            d=d, a=a, b=b, c=c, scale_a=sfa, scale_b=sfb,
+        )
+        ptx.ret()
+
+    return k
+
+
+def test_block_scale_mma_traces_on_sm_121a():
+    # GB10 exposes the NVFP4 block-scaled tensor cores (hardware-
+    # verified): the family check must accept an sm_121a module.
+    import warnings as _w
+    with _w.catch_warnings():
+        _w.simplefilter("error", FamilyTargetWarning)
+        _block_scale_kernel("sm_121a")._trace()
+
+
+def test_block_scale_mma_rejected_on_plain_sm_121():
+    # The plain (non-a) sm_121 target has no block-scale mma, matching
+    # ptxas: "Feature '.kind::mxf4nvf4' not supported on .target 'sm_121'".
+    from pyptx.spec.validate import PtxValidationError
+    with pytest.raises(PtxValidationError, match="requires target"):
+        _block_scale_kernel("sm_121")._trace()
 
 
 def test_foreign_family_mismatch_warns():

@@ -1369,7 +1369,8 @@ class _Mma:
         thread_id_b: "int | Reg" = 0,
         pred: "Reg | NegPred | None" = None,
     ) -> None:
-        """Block-scaled warp MMA: the NVFP4 / MX formats on sm_120a.
+        """Block-scaled warp MMA: the NVFP4 / MX formats on sm_120a
+        and sm_121a.
 
         Emits ``mma.sync.aligned.{shape}.row.col.kind::{kind}.block_scale
         .scale_vec::{scale_vec}X.f32.{dtype_a}.{dtype_b}.f32.{dtype_scale}``
@@ -1398,9 +1399,10 @@ class _Mma:
         within the quad. Registers are accepted wherever an immediate
         is, per the ISA.
 
-        Requires target ``sm_120a`` (or ``sm_120f`` from PTX ISA 8.8);
-        tracing for a target outside that family warns (or raises once
-        the strict target check is promoted).
+        Requires target ``sm_120a`` or ``sm_121a`` (or the matching
+        ``sm_120f``/``sm_121f`` family targets from PTX ISA 8.8);
+        tracing for a target outside those families warns (or raises
+        once the strict target check is promoted).
         """
         if kind not in self._BLOCK_SCALE_COMBOS:
             raise ValueError(
@@ -5364,7 +5366,10 @@ def _register_wrapper_overloads() -> None:
     # 9.7.16.4: shape m16n8k64 for the FP4 kinds, m16n8k32 for
     # mxf8f6f4; .scale_vec_size is optional in the grammar (implied 2X
     # for mxf4, 1X for mxf8f6f4) but the typed wrapper always emits it
-    # explicitly. Requires sm_120a (sm_120f from PTX ISA 8.8).
+    # explicitly. Requires sm_120a or sm_121a (the sm_120f/sm_121f
+    # family targets from PTX ISA 8.8). The sm_121a span is verified on
+    # GB10 hardware: ptxas 13.0+ assembles every form for sm_121a and
+    # the block-scaled tensor cores execute with correct numerics.
     register_overload(InstructionSpec(
         opcode="mma",
         modifier_groups=(
@@ -5396,9 +5401,9 @@ def _register_wrapper_overloads() -> None:
         ),
         min_operands=8,
         max_operands=8,
-        description="Block-scaled warp MMA: NVFP4/MX formats (sm_120a)",
+        description="Block-scaled warp MMA: NVFP4/MX formats (sm_120a/sm_121a)",
         since_version=(8, 7),
-        arch="sm_120a",
+        arch=("sm_120a", "sm_121a"),
     ))
 
 
