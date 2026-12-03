@@ -145,8 +145,10 @@ def _rn_encode(table: tuple[float, ...], v: float, *, max_code: int,
                 "cvt does not define NaN -> e2m1; handle NaN before encoding")
         return nan_code
     neg_half = len(table) // 2  # sign-bit code offset (8 for e2m1, 0x80 e4m3)
-    if v > table[max_code] or v < -table[max_code]:
-        return max_code | neg_half  # satfinite clamp, sign kept
+    if v > table[max_code]:
+        return max_code  # satfinite: clamp to +max, sign bit clear
+    if v < -table[max_code]:
+        return max_code | neg_half  # satfinite: clamp to -max
     if v == 0.0:
         return neg_half if math.copysign(1.0, v) < 0 else 0
     # Nearest representable value; NaN table entries are not candidates.
