@@ -1,11 +1,11 @@
 """Tests for ``ptx.mma.sync_block_scale(...)`` — block-scaled warp MMA.
 
-Plan: pyptx-nvfp4.md §3.2 (step 3). NVFP4/MX formats on sm_120a:
-kind::mxf4nvf4 / kind::mxf4 / kind::mxf8f6f4 with .block_scale.
+NVFP4/MX formats on sm_120a: kind::mxf4nvf4 / kind::mxf4 /
+kind::mxf8f6f4 with .block_scale.
 
 Emission goldens follow the ISA examples (PTX ISA 9.7.16.4); illegal
-combinations raise at trace time. The ptxas tests run on transformer-3
-and skip when the toolchain is missing.
+combinations raise at trace time. The ptxas tests skip when ptxas is
+not on PATH.
 """
 from __future__ import annotations
 
@@ -252,12 +252,12 @@ def test_nvfp4_form_fine_on_default_87():
 
 
 # ---------------------------------------------------------------------------
-# Target check integration: plain sm_120 raises (step 7 default) / warns
+# Target check integration: plain sm_120 raises (strict default) / warns
 # when the lenient phase is restored
 # ---------------------------------------------------------------------------
 
 def test_block_scale_on_plain_sm_120_raises():
-    # Step 7: the family-target check is a strict-mode error by default.
+    # The family-target check is a strict-mode error by default.
     from pyptx.spec.validate import PtxValidationError
 
     with pytest.raises(PtxValidationError, match="sm_120a"):
@@ -278,7 +278,7 @@ def test_block_scale_on_plain_sm_120_warns_when_lenient():
 
 
 # ---------------------------------------------------------------------------
-# ptxas: assembles on sm_120a, rejected on sm_120 (transformer-3)
+# ptxas: assembles on sm_120a, rejected on sm_120
 # ---------------------------------------------------------------------------
 
 def _ptx_bytes(text: str) -> bytes:
@@ -294,7 +294,7 @@ def _run_ptxas(text: str, arch: str):
 
 @pytest.mark.skipif(
     shutil.which("ptxas") is None,
-    reason="ptxas not available (run on transformer-3)",
+    reason="ptxas not available",
 )
 class TestPtxas:
     def test_nvfp4_form_assembles_on_sm_120a(self):

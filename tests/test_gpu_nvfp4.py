@@ -1,7 +1,7 @@
 """GPU tests for the NVFP4 path: block-scaled mma, packed cvt, ldmatrix.
 
-Plan: pyptx-nvfp4.md step 5. Each test compares hardware results with a
-numpy reference that decodes e2m1 / e4m3 / ue4m3 by table. The scale
+Each test compares hardware results with a numpy reference that decodes
+e2m1 / e4m3 / ue4m3 (tables from ``pyptx.codecs``). The scale
 metadata layout follows PTX ISA 9.7.16.4 Figures 46-48:
 
 - ``SF_A[i][c]`` = byte ``c`` of lane ``4*(i % 8)`` (rows 0-7) or
@@ -14,7 +14,7 @@ The random-scale test gives every row and every 16-wide block its own
 scale, so a swapped ``byte_id`` or ``thread_id`` fails. Unselected
 lanes' metadata registers are poisoned with the ue4m3 NaN encoding, so
 if the hardware reads them the result goes NaN and the test fails.
-Run on transformer-3; skips gracefully elsewhere.
+Skips gracefully on machines without a CUDA device + launch shim.
 """
 from __future__ import annotations
 
@@ -22,129 +22,30 @@ import numpy as np
 import pytest
 
 from pyptx import kernel, ptx, reg, smem, Tile
+from pyptx.codecs import (
+    E2M1_VALUES,
+    E4M3_VALUES,
+    UE4M3_VALUES,
+    encode_e2m1,
+    encode_e2m1_rn,
+    encode_e4m3_rn,
+    encode_ue4m3,
+)
 from pyptx.emitter import emit
 from pyptx.types import b8, b16, b32, b64, e2m1, e2m1x2, e4m3, e4m3x2, f16x2, f32, ue4m3, u32
 
 # ---------------------------------------------------------------------------
-# Decode tables (built from the format definitions, indexed by code point)
+# Host-side codec: tables + encoders come from pyptx.codecs, shared with
+# examples/blackwell/nvfp4_gemm.py. numpy views for table-indexed refs.
 # ---------------------------------------------------------------------------
 
-def _build_e2m1_table() -> np.ndarray:
-    """16 e2m1 values: 1 sign bit, 2 exponent, 1 mantissa (bias 1).
-
-    Subnormals are m/2 (0.5): m * 2^(1 - bias - mantissa_bits).
-    """
-    t = np.zeros(16, np.float64)
-    for code in range(16):
-        s = -1.0 if code & 0x8 else 1.0
-        e = (code >> 1) & 0x3
-        m = code & 0x1
-        if e == 0:
-            t[code] = s * (m / 2.0)  # subnormal: m * 2^(1-1) / 2^1
-        else:
-            t[code] = s * (1.0 + m / 2.0) * 2.0 ** (e - 1)
-    return t
-
-
-def _build_e4m3_table() -> np.ndarray:
-    """256 e4m3 values: 1 sign, 4 exponent, 3 mantissa (bias 7)."""
-    t = np.zeros(256, np.float64)
-    for code in range(256):
-        if code in (0x7F, 0xFF):
-            t[code] = np.nan
-            continue
-        s = -1.0 if code & 0x80 else 1.0
-        e = (code >> 3) & 0xF
-        m = code & 0x7
-        if e == 0:
-            t[code] = s * (m / 8.0) * 2.0 ** -6
-        else:
-            t[code] = s * (1.0 + m / 8.0) * 2.0 ** (e - 7)
-    return t
-
-
-def _build_ue4m3_table() -> np.ndarray:
-    """128 ue4m3 values: 4 exponent, 3 mantissa (bias 7), unsigned."""
-    t = np.zeros(128, np.float64)
-    for code in range(128):
-        if code == 0x7F:
-            t[code] = np.nan
-            continue
-        e = code >> 3
-        m = code & 0x7
-        if e == 0:
-            t[code] = (m / 8.0) * 2.0 ** -6
-        else:
-            t[code] = (1.0 + m / 8.0) * 2.0 ** (e - 7)
-    return t
-
-
-E2M1 = _build_e2m1_table()
-E4M3 = _build_e4m3_table()
-UE4M3 = _build_ue4m3_table()
-
-# Exact-value encoders: invert the tables (raise on non-exact values).
-_ENC_E2M1 = {round(v, 6): i for i, v in enumerate(E2M1)}
-_ENC_UE4M3 = {round(v, 6): i for i, v in enumerate(UE4M3) if not np.isnan(v)}
-
-
-def enc_e2m1(v: float) -> int:
-    v = float(v)
-    if v == 0.0:  # ±0.0 collapse to one dict key; keep the sign
-        return 8 if np.signbit(v) else 0
-    return _ENC_E2M1[round(v, 6)]
-
-
-def enc_ue4m3(v: float) -> int:
-    return _ENC_UE4M3[round(float(v), 6)]
-
-
-def _enc_by_table(table: np.ndarray, v: float, max_code: int, nan_code: int) -> int:
-    """Round-to-nearest-even encode by table, with satfinite clamping.
-
-    ``v`` must be the exact f32 value the hardware will see (the caller
-    rounds through np.float32 first). Ties go to the even mantissa code.
-    """
-    if np.isnan(v):
-        return nan_code
-    if v > table[max_code]:
-        return max_code
-    if v < -table[max_code]:
-        return max_code | 0b1000_0000 if len(table) > 128 else max_code | 0b1000
-    if v == 0.0:
-        # Sign-preserving zero: the negative-zero code is the first
-        # code of the negative half (8 for e2m1, 0x80 for e4m3).
-        return len(table) // 2 if np.signbit(v) else 0
-    # NaN table entries (e4m3 0x7F/0xFF) must not poison the search:
-    # ndarray.min() propagates NaN, which would empty `tied`.
-    dists = np.abs(np.where(np.isnan(table), np.inf, table.astype(np.float64)) - v)
-    dmin = dists.min()
-    tied = [c for c in range(len(table)) if dists[c] <= dmin + 1e-12]
-    c = tied[0]
-    for t in tied:
-        if t & 1 == 0:  # even mantissa bit wins ties
-            c = t
-            break
-    if table[c] == 0.0:
-        # RN underflow (and zero-vs-zero ties) preserves the sign:
-        # -tiny rounds to -0, never +0.
-        return len(table) // 2 if np.signbit(v) else 0
-    return c
-
-
-def _f32(v: float) -> float:
-    """The exact value the hardware sees after the f32 param load."""
-    return float(np.float32(v))
-
-
-def enc_e2m1_rn(v: float) -> int:
-    """rn encode to e2m1 by table; satfinite clamps at +/-6."""
-    return _enc_by_table(E2M1, _f32(v), max_code=7, nan_code=15)
-
-
-def enc_e4m3_rn(v: float) -> int:
-    """rn encode to e4m3 by table; satfinite clamps at +/-448."""
-    return _enc_by_table(E4M3, _f32(v), max_code=0x7E, nan_code=0x7F)
+E2M1 = np.asarray(E2M1_VALUES)
+E4M3 = np.asarray(E4M3_VALUES)
+UE4M3 = np.asarray(UE4M3_VALUES)
+enc_e2m1 = encode_e2m1
+enc_ue4m3 = encode_ue4m3
+enc_e2m1_rn = encode_e2m1_rn
+enc_e4m3_rn = encode_e4m3_rn
 
 
 def _f16_bits(v: float) -> int:
@@ -642,7 +543,7 @@ def test_fragment_packers_round_trip_through_layouts():
 
 
 # ---------------------------------------------------------------------------
-# GPU correctness (transformer-3)
+# GPU correctness
 # ---------------------------------------------------------------------------
 
 def _require_gpu():

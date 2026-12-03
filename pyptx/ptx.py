@@ -196,11 +196,11 @@ def _emit(
     else:
         issues = validate_or_raise(inst)
 
-    # Family-specific target check (pyptx-nvfp4.md §3.3): a spec that
-    # names an `a`-suffix target (sm_90a, sm_100a, sm_120a) is only
-    # assembled on targets of that family. Surfaced at trace time as a
-    # warning (error once promoted — plan step 7). The ptx.inst escape
-    # hatch skips it, matching its advisory-validation contract.
+    # Family-specific target check: a spec that names an `a`-suffix
+    # target (sm_90a, sm_100a, sm_120a) is only assembled on targets of
+    # that family, so a mismatch is surfaced at trace time (an error in
+    # strict mode). The ptx.inst escape hatch skips it, matching its
+    # advisory-validation contract.
     if not via_escape_hatch:
         target = getattr(ctx, "target", None)
         if target is not None:

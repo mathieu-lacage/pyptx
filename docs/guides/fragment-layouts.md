@@ -301,9 +301,7 @@ The block-scaled MMA (`mma.sync.aligned.m16n8k64...block_scale`) keeps
 the warp-level fragment idea but adds two twists: four e2m1 values pack
 into each byte of global memory (eight per `.b32` register), and each
 row of A and each 16-wide K-block gets a ue4m3 scale factor that
-arrives through *metadata registers*, not through A or B. Get either
-half wrong and the GEMM is wrong only for some scale patterns — the
-kind of bug a uniform-ones test never catches.
+arrives through *metadata registers*, not through A or B.
 
 ### The packed A fragment
 
@@ -339,31 +337,29 @@ registers (`b0` at `t_in_group*4`, `b1` at `+16` of `B_T`'s row
 `group_id`) — see `examples/blackwell/nvfp4_gemm.py` for the whole
 tile end to end.
 
-### ldmatrix.x4 On A Packed FP4 Tile
+### Loading A From Smem With ldmatrix.x4
 
-`ldmatrix.x4` loads 32 consecutive 16-byte rows — one per lane — and
-deals them into the four `.b32` registers of the A fragment. A 16x64
-FP4 tile is 16 rows of 32 bytes — **byte-for-byte a 16x16 b16 tile** —
-so the address pattern is the canonical `m16n8k16` A load. Stage the
-tile row-major in smem (lane `l` can copy its 16 bytes at tile offset
-`16*l`, or any staging that leaves the tile row-major), then have lane
-`8m + s` point at the 16-byte group
+When A is staged in shared memory instead of global, `ptx.ldmatrix`
+produces the same four fragment registers as the loads above. Stage
+the 16x64 FP4 tile row-major — 16 rows of 32 bytes, byte-for-byte a
+16x16 b16 tile, so the canonical `m16n8k16` A-load pattern applies
+(lane `l` can copy its 16 bytes to tile offset `16*l`, or any staging
+that leaves the tile row-major) — and have lane `8m + s` point at its
+16-byte group
 
 ```
 32*s + 16*(m >> 1) + 256*(m & 1)
 ```
 
-— row `s`, k-half `m >> 1`, row-block `m & 1`: lanes 0-7 cover rows
-0-7 k-half 0, lanes 8-15 rows 8-15 k-half 0, lanes 16-23 rows 0-7
-k-half 1, lanes 24-31 rows 8-15 k-half 1. Each 16-byte group is one
-fragment register's worth (8 packed e2m1); ldmatrix deals each group's
-bytes to the four lanes of the quad, and `a0..a3` come out identical
-to the four `ld.global.u32` loads above:
+— row `s`, k-half `m >> 1`, row-block `m & 1`. Then:
 
 ```python
 ptx.ldmatrix(dst=[a0, a1, a2, a3], src=ptx.addr(src), layout="m8n8.x4")
-``` `tests/test_gpu_nvfp4.py::test_gpu_ldmatrix_feeds_mma_from_smem`
-pins this on hardware by requiring both paths to give the same D.
+```
+
+`a0..a3` come out identical to the four `ld.global.u32` loads above;
+`tests/test_gpu_nvfp4.py::test_gpu_ldmatrix_feeds_mma_from_smem` pins
+this on hardware by requiring both paths to give the same D.
 
 The `.b8x16.b4x16_p64` ldmatrix forms are *not* needed for NVFP4:
 they serve unpacked FP4 in 8-bit containers, and NVFP4 weights arrive
@@ -371,21 +367,21 @@ packed.
 
 ### The Scale Side: Metadata Registers
 
-Each lane also carries a `.b32` **scale metadata register** — four
-ue4m3 bytes, little-endian, byte `c` = scale of K-block `c` (a
-16-wide chunk of K). The `byte_id` / `thread_id` operands tell the
-hardware which lanes' registers and which byte to read:
+Each lane also carries a `.b32` **scale metadata register**: four
+ue4m3 bytes, little-endian, byte `c` = the scale of K-block `c` (a
+16-wide chunk of K). The `byte_id` / `thread_id` modifiers you pass
+to `ptx.mma.sync_block_scale` fix which lanes must carry which
+scales:
 
-- **`byte_id`** picks the byte for `1X`/`2X` kinds. With `scale_vec::4X`
-  (the NVFP4 shape), all four bytes are used and `byte_id` must be 0.
-- **`thread-id-a`** selects which lanes carry A's row scales. With
-  `thread-id-a = 0`, lane `4q + 0` holds row `q`'s four chunk scales
-  and lane `4q + 1` holds row `q + 8`'s — i.e. lanes where
-  `laneid & 3 < 2`. With `thread-id-a = 1`, threads 2 and 3 carry the
-  rows instead. Every lane in a quad holds *one row's* four scales,
-  so a `(16, 4) uint8` SFA tile is four byte-aligned u32 loads.
-- **`thread-id-b`** selects the lane carrying B's column scales:
-  with `thread-id-b = 3`, lane `4q + 3` holds column `q`'s four
+- With `scale_vec::4X` (the NVFP4 shape), all four bytes of every
+  metadata register are used and `byte_id` must be 0.
+- With `thread-id-a = 0`, lane `4q + 0` holds row `q`'s four chunk
+  scales and lane `4q + 1` holds row `q + 8`'s — i.e. lanes where
+  `laneid & 3 < 2`. `thread-id-a = 1` moves the rows to threads 2
+  and 3 instead. Either way every lane in a quad holds *one row's*
+  four scales, so a `(16, 4) uint8` SFA tile is four byte-aligned
+  u32 loads.
+- With `thread-id-b = 3`, lane `4q + 3` holds column `q`'s four
   scales. A quad's lanes all hold the *same* row of B, so one lane
   per quad suffices. Storing `scale_B` transposed as `(8, 4) uint8`
   makes that lane's load one aligned u32.

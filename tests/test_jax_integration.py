@@ -35,12 +35,13 @@ def _device_cc() -> tuple[int, int] | None:
 
 _CC = _device_cc()
 
-# The TestJaxLowering kernels target sm_90a. Lowering compiles the PTX
-# to a cubin and loads it, and neither the driver nor ptxas will accept
-# an arch-specific binary on a foreign family (CUDA_ERROR_
-# NO_BINARY_FOR_GPU) — so on a GPU of another family, skip. CPU-only
-# machines keep running these: without a device the cubin step is
-# skipped there.
+# Every TestJaxLowering kernel is declared arch="sm_90a". The skip is
+# keyed to that declared target, not to the instruction bodies: ptxas
+# emits an sm_90a cubin from the target alone, and a foreign family
+# rejects it at cuModuleLoadData (CUDA_ERROR_NO_BINARY_FOR_GPU) even
+# for an instruction-trivial kernel — so on a GPU of another family,
+# skip. CPU-only machines keep running these: without a device the
+# cubin step is skipped there.
 _SM90A_REQUIRED = pytest.mark.skipif(
     jax.default_backend() == "gpu" and (_CC is None or _CC[0] != 9),
     reason=f"sm_90a kernels need a Hopper GPU; device cc is {_CC}",

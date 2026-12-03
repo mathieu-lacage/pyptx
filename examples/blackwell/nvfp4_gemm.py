@@ -4,9 +4,9 @@ Single-warp design — one CTA computes one 16x8 output tile from one
 16x64 slice of A and one 8x64 slice of B, using
 ``mma.sync.aligned.m16n8k64.row.col.kind::mxf4nvf4.block_scale.scale_vec::4X``
 with e2m1 operands and ue4m3 scale factors. Direct global-memory loads,
-no SMEM staging — the point is the canonical NVFP4 GEMM tile end to end:
-packed FP4 fragments, per-row/per-block scale metadata, and the fp32
-accumulator. Chain CTAs over K (or stage via cp.async) for a real GEMM.
+no SMEM staging: packed FP4 fragments, per-row/per-block scale metadata,
+and the fp32 accumulator. Chain CTAs over K (or stage via cp.async) for
+a real GEMM.
 
 Inputs (all torch/jax arrays on device):
   A:    (16, 64) e2m1 values, packed row-major -> (16, 32) uint8.
@@ -63,61 +63,20 @@ from __future__ import annotations
 
 import numpy as np
 
-from pyptx import Tile, kernel, ptx, reg
+from pyptx import codecs, Tile, kernel, ptx, reg
 from pyptx.types import b32, f32, pred, u8, ue4m3, u32
 
 BM, BN, BK = 16, 8, 64  # one m16n8k64 mma; K = 4 blocks x 16
 
 
 # ---------------------------------------------------------------------------
-# e2m1 / ue4m3 codec (decode by table, encode by inverse lookup)
+# e2m1 / ue4m3 codec — the shared implementation lives in pyptx.codecs
 # ---------------------------------------------------------------------------
 
-def _e2m1_table() -> np.ndarray:
-    """16 e2m1 values by code point: 1 sign, 2 exp (bias 1), 1 mantissa.
-
-    Subnormals are m/2 (0.5): m * 2^(1 - bias - mantissa_bits).
-    """
-    t = np.zeros(16, np.float64)
-    for code in range(16):
-        s = -1.0 if code & 0x8 else 1.0
-        e = (code >> 1) & 0x3
-        m = code & 0x1
-        t[code] = s * ((m / 2.0) if e == 0
-                       else (1.0 + m / 2.0) * 2.0 ** (e - 1))
-    return t
-
-
-def _ue4m3_table() -> np.ndarray:
-    """128 ue4m3 values by code point: 4 exp (bias 7), 3 mantissa."""
-    t = np.zeros(128, np.float64)
-    for code in range(128):
-        if code == 0x7F:
-            t[code] = np.nan
-            continue
-        e, m = code >> 3, code & 0x7
-        t[code] = (m / 8.0) * 2.0 ** -6 if e == 0 else (1.0 + m / 8.0) * 2.0 ** (e - 7)
-    return t
-
-
-E2M1 = _e2m1_table()
-UE4M3 = _ue4m3_table()
-
-_ENC_E2M1 = {round(v, 9): i for i, v in enumerate(E2M1)}
-
-
-def enc_e2m1(v: float) -> int:
-    """Exact e2m1 code; raises on values the format cannot represent."""
-    return _ENC_E2M1[round(float(v), 9)]
-
-
-def enc_ue4m3(v: float) -> int:
-    """Exact ue4m3 code; raises on values the format cannot represent."""
-    key = round(float(v), 9)
-    for code in range(128):
-        if not np.isnan(UE4M3[code]) and round(float(UE4M3[code]), 9) == key:
-            return code
-    raise ValueError(f"ue4m3 cannot represent {v} exactly")
+E2M1 = np.asarray(codecs.E2M1_VALUES)   # code point -> value, for decode
+UE4M3 = np.asarray(codecs.UE4M3_VALUES)
+enc_e2m1 = codecs.encode_e2m1
+enc_ue4m3 = codecs.encode_ue4m3
 
 
 def pack_e2m1_rows(vals: np.ndarray) -> np.ndarray:

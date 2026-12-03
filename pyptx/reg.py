@@ -399,15 +399,7 @@ def _prefix_for(dtype: PtxType) -> str:
 
 
 def _require_register_dtype(dtype: PtxType) -> None:
-    """Reject types that PTX registers cannot hold.
-
-    ``e2m1`` exists for instruction modifiers and spec validation only:
-    a lone FP4 value never occupies a register — a ``.b32`` register
-    holds eight of them (mma.sync fragments) and a ``.b8`` holds two
-    (the ``cvt.rn.satfinite.e2m1x2.f32`` destination). The scale formats
-    ``ue4m3`` / ``ue8m0`` likewise live packed four-to-a-.b32 in the
-    block-scaled ``mma.sync`` scale operands.
-    """
+    """Reject types that PTX registers cannot hold."""
     if dtype.name == "e2m1":
         raise ValueError(
             "PTX registers never hold a lone e2m1: a .b32 register holds "

@@ -2,7 +2,7 @@
 
 Local tests cover the e2m1 codec, the fp64 reference, and the emitted
 PTX. The GPU test compares the kernel against ``gemm_ref`` on device and
-skips without jax[cuda] + shim + a real NVIDIA GPU (transformer-3).
+skips without jax[cuda] + the launch shim + a real NVIDIA GPU.
 """
 from __future__ import annotations
 
@@ -96,7 +96,7 @@ def test_emits_block_scaled_mma_and_predicated_scale_loads():
 
 
 # ---------------------------------------------------------------------------
-# GPU (transformer-3)
+# GPU
 # ---------------------------------------------------------------------------
 
 def _require_gpu():

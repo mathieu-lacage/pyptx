@@ -722,18 +722,16 @@ def validate_or_raise(inst: Instruction) -> list[ValidationIssue]:
 
 
 # ---------------------------------------------------------------------------
-# Family-specific target check (pyptx-nvfp4.md §3.3)
+# Family-specific target check
 #
 # A spec may name an ``a``-suffix target (``sm_90a``, ``sm_100a``,
 # ``sm_120a``). Such features exist only on that family: assembling them
 # for a plain ``sm_120`` module is rejected by ptxas. The check below
 # surfaces that mismatch at trace time instead.
 #
-# The check is a *strict-mode error* by default (plan step 7): a family
-# mismatch is almost certainly a bug, and the fork's corpus and examples
-# trace clean with the check on. ``set_family_target_check_error(False)``
-# restores the earlier lenient warning behavior if a legacy corpus needs
-# to keep tracing.
+# The check is a *strict-mode error* by default: a family mismatch is
+# almost certainly a bug. ``set_family_target_check_error(False)``
+# downgrades it to a warning if a legacy corpus needs to keep tracing.
 # ---------------------------------------------------------------------------
 
 

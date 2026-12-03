@@ -1,7 +1,5 @@
 """Tests for the packed cvt forms (NVFP4 quantization path).
 
-Plan: pyptx-nvfp4.md §3.4 (step 4).
-
 - ``cvt.rn.satfinite[.relu].e2m1x2.f32 d, a, b`` — two fp32 into one
   .b8 of two e2m1 (activation quantization);
 - ``cvt.rn.satfinite[.relu].e4m3x2.f32 d, a, b`` — two fp32 into a
@@ -180,7 +178,7 @@ def test_packed_cvt_validates_cleanly():
 
 
 # ---------------------------------------------------------------------------
-# ptxas: assemble on sm_120a (transformer-3)
+# ptxas: assemble on sm_120a (needs ptxas; skipped without it)
 # ---------------------------------------------------------------------------
 
 def _run_ptxas(text: str, arch: str):
@@ -192,7 +190,7 @@ def _run_ptxas(text: str, arch: str):
 
 @pytest.mark.skipif(
     shutil.which("ptxas") is None,
-    reason="ptxas not available (run on transformer-3)",
+    reason="ptxas not available",
 )
 class TestPtxas:
     def test_packed_forms_assemble_on_sm_120a(self):

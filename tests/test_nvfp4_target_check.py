@@ -1,11 +1,9 @@
 """Family-specific target check + the block-scaled mma spec.
 
-Plan: pyptx-nvfp4.md §3.3 (step 2) and step 7 (strict default).
-
 A spec that names an ``a``-suffix target (``sm_120a``) describes a
 family-specific feature: ptxas rejects it when the module targets a
 plain or foreign family. The validator surfaces that mismatch at trace
-time — a strict-mode error by default (step 7);
+time — a strict-mode error by default;
 ``set_family_target_check_error(False)`` downgrades to a warning.
 
 The block-scaled ``mma.sync`` overload (kind::mxf4 / mxf4nvf4 /

@@ -1,7 +1,5 @@
 """NVFP4-era types: e2m1, the block-scale formats, and the packed pairs.
 
-Plan: pyptx-nvfp4.md §3.1 (step 1).
-
 The types exist for instruction modifiers and spec validation. A lone
 e2m1 never occupies a register — reg.scalar(e2m1) must raise with a
 message that points at the packed forms.
