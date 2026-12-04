@@ -34,6 +34,15 @@ from pyptx.linker import link, nvjitlink_available
 from pyptx.parser import parse
 from pyptx.types import PtxType, bf16, f16, f32, f64, s16, s64, u32, u64, u8
 
+# The GPU tests in this file trace at the oldest architecture the CUDA 13
+# toolchain still supports (Turing, sm_75). PTX is forward-compatible, so
+# any device at or above _TARGET consumes the traced inputs: the execution
+# tests link through the device's detected arch and run on whatever GPU
+# the machine has. The execution gates skip only when no device is visible
+# or the device is older than _TARGET_CC.
+_TARGET = "sm_75"
+_TARGET_CC = (7, 5)
+
 
 @device_function(args=(u32,), return_type=u32)
 def add_one(x):
@@ -77,10 +86,10 @@ class TestDefinition:
         assert add_one.function() is add_one.function()
 
     def test_standalone_module_golden(self):
-        text = add_one.ptx(arch="sm_90")
+        text = add_one.ptx(arch=_TARGET)
         assert text == (
             ".version 8.5\n"
-            ".target sm_90\n"
+            ".target sm_75\n"
             ".address_size 64\n"
             "\n"
             ".visible .func (.param .b32 add_one_retval0) add_one(\n"
@@ -97,7 +106,7 @@ class TestDefinition:
         )
 
     def test_module_roundtrip(self):
-        text = add_one.ptx(arch="sm_90")
+        text = add_one.ptx(arch=_TARGET)
         assert emit(parse(text)) == text
 
     def test_arch_required_for_module(self):
@@ -120,7 +129,7 @@ class TestDefinition:
 @kernel(
     raw_params=(("u64.ptr.global.palign1", "out"),),
     block=(256, 1, 1),
-    arch="sm_90",
+    arch=_TARGET,
 )
 def call_add_one(out):
     rd = reg.scalar(u64)
@@ -170,7 +179,7 @@ class TestCallSite:
         def noop():
             ptx.ret()
 
-        @kernel(raw_params=(("u64.ptr.global.palign1", "out"),), block=(64, 1, 1), arch="sm_90")
+        @kernel(raw_params=(("u64.ptr.global.palign1", "out"),), block=(64, 1, 1), arch=_TARGET)
         def call_noop(out):
             noop()
             ptx.ret()
@@ -218,7 +227,7 @@ class TestCallSite:
         @kernel(
             raw_params=(("u64.ptr.global.palign1", "out"),),
             block=(64, 1, 1),
-            arch="sm_90",
+            arch=_TARGET,
         )
         def another(out):
             tid = reg.from_(ptx.special.tid.x(), u32)
@@ -257,7 +266,7 @@ def d2d_outer(x):
 @kernel(
     raw_params=(("u64.ptr.global.palign1", "out"),),
     block=(256, 1, 1),
-    arch="sm_90",
+    arch=_TARGET,
 )
 def call_d2d_outer(out):
     rd = reg.scalar(u64)
@@ -276,7 +285,7 @@ def call_d2d_outer(out):
 
 class TestDeviceToDevice:
     def test_callee_declared_extern(self):
-        text = d2d_outer.ptx(arch="sm_90")
+        text = d2d_outer.ptx(arch=_TARGET)
         # inner is declared .extern (NVCC rdc spelling), not defined; the
         # callseq references it by name.
         assert (
@@ -313,7 +322,7 @@ class TestDeviceToDevice:
         assert d2d_inner.function() is d2d_inner.function()
 
     def test_module_roundtrip(self):
-        text = d2d_outer.ptx(arch="sm_90")
+        text = d2d_outer.ptx(arch=_TARGET)
         assert emit(parse(text)) == text
 
     def test_kernel_module_roundtrip(self):
@@ -364,7 +373,7 @@ def p4_fmul(x, y):
 @kernel(
     raw_params=(("u64.ptr.global.palign1", "out"),),
     block=(256, 1, 1),
-    arch="sm_90",
+    arch=_TARGET,
 )
 def call_p4_add64(out):
     g = _global_out()
@@ -394,7 +403,7 @@ def _global_out():
 @kernel(
     raw_params=(("u64.ptr.global.palign1", "out"),),
     block=(256, 1, 1),
-    arch="sm_90",
+    arch=_TARGET,
 )
 def call_add_two_void(out):
     g = _global_out()
@@ -413,7 +422,7 @@ def call_add_two_void(out):
 @kernel(
     raw_params=(("u64.ptr.global.palign1", "out"),),
     block=(256, 1, 1),
-    arch="sm_90",
+    arch=_TARGET,
 )
 def call_p4_neg64(out):
     g = _global_out()
@@ -432,7 +441,7 @@ def call_p4_neg64(out):
 @kernel(
     raw_params=(("u64.ptr.global.palign1", "out"),),
     block=(256, 1, 1),
-    arch="sm_90",
+    arch=_TARGET,
 )
 def call_p4_dmul(out):
     g = _global_out()
@@ -453,7 +462,7 @@ def call_p4_dmul(out):
 @kernel(
     raw_params=(("u64.ptr.global.palign1", "out"),),
     block=(256, 1, 1),
-    arch="sm_90",
+    arch=_TARGET,
 )
 def call_p4_fmul(out):
     g = _global_out()
@@ -473,13 +482,13 @@ def call_p4_fmul(out):
 
 class TestBroadTypes:
     def test_wide_scalar_slots(self):
-        text = p4_add64.ptx(arch="sm_90")
+        text = p4_add64.ptx(arch=_TARGET)
         assert "(.param .b64 p4_add64_retval0)" in text
         assert "ld.param.u64" in text
         assert "st.param.u64 [p4_add64_retval0]" in text
 
     def test_s64_uses_typed_access(self):
-        text = p4_neg64.ptx(arch="sm_90")
+        text = p4_neg64.ptx(arch=_TARGET)
         assert ".param .b64 p4_neg64_param_0" in text
         assert "ld.param.s64" in text
         assert "st.param.s64 [p4_neg64_retval0]" in text
@@ -594,7 +603,7 @@ class TestValidation:
             ptx.add(u32, r, x, SCALE)
             return r
 
-        text = scale_add.ptx(arch="sm_90")
+        text = scale_add.ptx(arch=_TARGET)
         assert (
             ".visible .func (.param .b32 scale_add_retval0) scale_add(" in text
         )
@@ -654,7 +663,7 @@ def _make_scale_add():
 class TestSpecialize:
     def test_variant_golden(self):
         fast = _make_scale_add().specialize(SCALE=4)
-        text = fast.ptx(arch="sm_90")
+        text = fast.ptx(arch=_TARGET)
         assert (
             ".visible .func (.param .b32 scale_add_SCALE4_retval0) "
             "scale_add_SCALE4(" in text
@@ -665,7 +674,7 @@ class TestSpecialize:
     def test_base_uses_signature_defaults(self):
         # The unspecialized base keeps its own symbol and default value.
         base = _make_scale_add()
-        text = base.ptx(arch="sm_90")
+        text = base.ptx(arch=_TARGET)
         assert ".visible .func (.param .b32 scale_add_retval0) scale_add(" in text
         assert "add.u32 %r1, %r0, 2;" in text
 
@@ -673,9 +682,9 @@ class TestSpecialize:
         base = _make_scale_add()
         small = base.specialize(SCALE=2)
         big = base.specialize(SCALE=8)
-        assert "scale_add_SCALE2(" in small.ptx(arch="sm_90")
-        assert "scale_add_SCALE8(" in big.ptx(arch="sm_90")
-        assert small.ptx(arch="sm_90") != big.ptx(arch="sm_90")
+        assert "scale_add_SCALE2(" in small.ptx(arch=_TARGET)
+        assert "scale_add_SCALE8(" in big.ptx(arch=_TARGET)
+        assert small.ptx(arch=_TARGET) != big.ptx(arch=_TARGET)
 
     def test_variants_memoized_per_base(self):
         base = _make_scale_add()
@@ -691,7 +700,7 @@ class TestSpecialize:
         fast = _make_scale_add().specialize(SCALE=4)
         faster = fast.specialize(SCALE=8)
         assert faster._name == "scale_add_SCALE8"
-        assert "add.u32 %r1, %r0, 8;" in faster.ptx(arch="sm_90")
+        assert "add.u32 %r1, %r0, 8;" in faster.ptx(arch=_TARGET)
         # A no-op rebind of a variant returns that variant.
         assert fast.specialize() is fast
 
@@ -705,7 +714,7 @@ class TestSpecialize:
 
     def test_explicit_name(self):
         fast = _make_scale_add().specialize(SCALE=4, name="fast_path")
-        assert "fast_path(" in fast.ptx(arch="sm_90")
+        assert "fast_path(" in fast.ptx(arch=_TARGET)
         assert "unsigned int fast_path(unsigned int x);" in fast.cuda_declaration()
 
     def test_invalid_name_rejected(self):
@@ -733,7 +742,7 @@ class TestSpecialize:
         assert "SCALE" not in repr(_make_scale_add())
 
     def test_module_roundtrip(self):
-        text = _make_scale_add().specialize(SCALE=4).ptx(arch="sm_90")
+        text = _make_scale_add().specialize(SCALE=4).ptx(arch=_TARGET)
         assert emit(parse(text)) == text
 
     def test_variant_callseq_uses_mangled_symbol(self):
@@ -742,7 +751,7 @@ class TestSpecialize:
         @kernel(
             raw_params=(("u64.ptr.global.palign1", "out"),),
             block=(64, 1, 1),
-            arch="sm_90",
+            arch=_TARGET,
         )
         def call_variant(out):
             g = _global_out()
@@ -778,7 +787,7 @@ spec_scale_x4 = spec_scale.specialize(SCALE=4)
 @kernel(
     raw_params=(("u64.ptr.global.palign1", "out"),),
     block=(256, 1, 1),
-    arch="sm_90",
+    arch=_TARGET,
 )
 def call_two_variants(out):
     g = _global_out()
@@ -814,7 +823,7 @@ def spec_outer(x):
 @kernel(
     raw_params=(("u64.ptr.global.palign1", "out"),),
     block=(256, 1, 1),
-    arch="sm_90",
+    arch=_TARGET,
 )
 def call_spec_outer(out):
     g = _global_out()
@@ -845,7 +854,7 @@ class TestSpecializeIntegration:
         assert emit(parse(text)) == text
 
     def test_d2d_outer_declares_specialized_inner(self):
-        text = spec_outer.ptx(arch="sm_90")
+        text = spec_outer.ptx(arch=_TARGET)
         assert (
             ".extern .func (.param .b32 func_retval0) spec_inner_K5\n"
             "(\n"
@@ -867,8 +876,8 @@ class TestSpecializeIntegration:
         ]
         assert _unresolved_externs(call_spec_outer.module()) == ("spec_outer",)
         # Each variant definition module resolves everything it references.
-        assert _unresolved_externs(spec_scale_x4.module(arch="sm_90")) == ()
-        assert _unresolved_externs(spec_inner_x5.module(arch="sm_90")) == ()
+        assert _unresolved_externs(spec_scale_x4.module(arch=_TARGET)) == ()
+        assert _unresolved_externs(spec_inner_x5.module(arch=_TARGET)) == ()
 
 
 # ---------------------------------------------------------------------------
@@ -891,7 +900,7 @@ class TestAssemblyErrors:
         a = self._named("dup", (u32,), u32)
         b = self._named("dup", (u32,), None)
 
-        @kernel(raw_params=(("u64.ptr.global.palign1", "out"),), block=(64, 1, 1), arch="sm_90")
+        @kernel(raw_params=(("u64.ptr.global.palign1", "out"),), block=(64, 1, 1), arch=_TARGET)
         def calls_both(out):
             tid = reg.from_(ptx.special.tid.x(), u32)
             y = a(tid)
@@ -905,7 +914,7 @@ class TestAssemblyErrors:
         a = self._named("dup", (u32,), u32)
         b = self._named("dup", (u32,), None)
 
-        @device_function(args=(u32,), return_type=u32, arch="sm_90")
+        @device_function(args=(u32,), return_type=u32, arch=_TARGET)
         def outer(x):
             y = a(x)
             b(y)
@@ -920,7 +929,7 @@ class TestAssemblyErrors:
         a = self._named("dup", (u32,), u32)
         b = self._named("dup", (u32,), u32)
 
-        @kernel(raw_params=(("u64.ptr.global.palign1", "out"),), block=(64, 1, 1), arch="sm_90")
+        @kernel(raw_params=(("u64.ptr.global.palign1", "out"),), block=(64, 1, 1), arch=_TARGET)
         def calls_both(out):
             tid = reg.from_(ptx.special.tid.x(), u32)
             a(tid)
@@ -938,7 +947,7 @@ class TestAssemblyErrors:
         # callee's own references live in the callee's module.
         assert _unresolved_externs(call_d2d_outer.module()) == ("d2d_outer",)
         # A definition-only module resolves everything.
-        assert _unresolved_externs(add_one.module(arch="sm_90")) == ()
+        assert _unresolved_externs(add_one.module(arch=_TARGET)) == ()
 
 
 class TestExport:
@@ -977,7 +986,7 @@ _ptxas = shutil.which("ptxas")
 _nvcc = shutil.which("nvcc")
 
 
-def _device_compile(ptx_text: str, out, arch: str = "sm_90"):
+def _device_compile(ptx_text: str, out, arch: str = _TARGET):
     """Relocatable compile via ``nvcc --device-c`` — the correct assemble
     gate for modules whose device-function calls are external references
     (whole-program ptxas rejects unresolved symbols by design)."""
@@ -996,10 +1005,10 @@ class TestPtxas:
         import subprocess
 
         path = tmp_path / "df.ptx"
-        add_one.export(path=str(path), arch="sm_90")
+        add_one.export(path=str(path), arch=_TARGET)
         out = tmp_path / "df.cubin"
         result = subprocess.run(
-            [_ptxas, "-arch=sm_90", "-o", str(out), str(path)],
+            [_ptxas, f"-arch={_TARGET}", "-o", str(out), str(path)],
             capture_output=True,
             text=True,
         )
@@ -1017,7 +1026,7 @@ class TestPtxas:
     def test_device_to_device_module_reloc_compiles(self, tmp_path):
         # d2d_outer's module declares d2d_inner extern: relocatable gate.
         result = _device_compile(
-            d2d_outer.ptx(arch="sm_90"), tmp_path / "d2d.o"
+            d2d_outer.ptx(arch=_TARGET), tmp_path / "d2d.o"
         )
         assert result.returncode == 0, result.stderr
 
@@ -1030,10 +1039,10 @@ class TestPtxas:
         import subprocess
 
         path = tmp_path / f"{df._name}.ptx"
-        df.export(path=str(path), arch="sm_90")
+        df.export(path=str(path), arch=_TARGET)
         out = tmp_path / f"{df._name}.cubin"
         result = subprocess.run(
-            [_ptxas, "-arch=sm_90", "-o", str(out), str(path)],
+            [_ptxas, f"-arch={_TARGET}", "-o", str(out), str(path)],
             capture_output=True,
             text=True,
         )
@@ -1064,7 +1073,7 @@ class TestPtxas:
 
     @pytest.mark.skipif(_nvcc is None, reason="nvcc not in PATH")
     def test_d2d_with_specialized_inner_reloc_compiles(self, tmp_path):
-        result = _device_compile(spec_outer.ptx(arch="sm_90"), tmp_path / "spec_d2d.o")
+        result = _device_compile(spec_outer.ptx(arch=_TARGET), tmp_path / "spec_d2d.o")
         assert result.returncode == 0, result.stderr
 
     @pytest.mark.parametrize(
@@ -1074,10 +1083,10 @@ class TestPtxas:
         import subprocess
 
         path = tmp_path / f"{v._name}.ptx"
-        v.export(path=str(path), arch="sm_90")
+        v.export(path=str(path), arch=_TARGET)
         out = tmp_path / f"{v._name}.cubin"
         result = subprocess.run(
-            [_ptxas, "-arch=sm_90", "-o", str(out), str(path)],
+            [_ptxas, f"-arch={_TARGET}", "-o", str(out), str(path)],
             capture_output=True,
             text=True,
         )
@@ -1277,14 +1286,14 @@ class TestLink:
 
     def test_ptx_plus_ptx_produces_elf_cubin(self):
         cubin = link(
-            [emit(call_add_one.module()), add_one.ptx(arch="sm_90")],
-            arch="sm_90",
+            [emit(call_add_one.module()), add_one.ptx(arch=_TARGET)],
+            arch=_TARGET,
         )
         assert cubin.startswith(b"\x7fELF")
 
     def test_missing_definition_named_in_error(self):
         with pytest.raises(RuntimeError, match="add_one"):
-            link([emit(call_add_one.module())], arch="sm_90")
+            link([emit(call_add_one.module())], arch=_TARGET)
 
     def test_arch_required_without_device_detection(self):
         # Force the no-device path regardless of the test machine: the
@@ -1293,31 +1302,31 @@ class TestLink:
 
         with mock.patch("pyptx.linker._detect_arch", return_value=None):
             with pytest.raises(ValueError, match="pass arch="):
-                link([add_one.ptx(arch="sm_90")])
+                link([add_one.ptx(arch=_TARGET)])
 
     def test_bad_input_kind_rejected(self):
         with pytest.raises(ValueError, match="unknown input kind"):
-            link([add_one.ptx(arch="sm_90"), (b"\x7fELF", "bogus")], arch="sm_90")
+            link([add_one.ptx(arch=_TARGET), (b"\x7fELF", "bogus")], arch=_TARGET)
 
     def test_variants_link_with_their_definitions(self):
         cubin = link(
             [
                 emit(call_two_variants.module()),
-                spec_scale_x2.ptx(arch="sm_90"),
-                spec_scale_x4.ptx(arch="sm_90"),
+                spec_scale_x2.ptx(arch=_TARGET),
+                spec_scale_x4.ptx(arch=_TARGET),
             ],
-            arch="sm_90",
+            arch=_TARGET,
         )
         assert cubin.startswith(b"\x7fELF")
 
     def test_missing_variant_definitions_named_in_error(self):
         with pytest.raises(RuntimeError, match="spec_scale_SCALE"):
-            link([emit(call_two_variants.module())], arch="sm_90")
+            link([emit(call_two_variants.module())], arch=_TARGET)
 
 
 @pytest.mark.skipif(_CC is None, reason="no CUDA device visible")
-@pytest.mark.skipif(_CC is not None and _CC < (9, 0),
-                    reason="device compute capability below the sm_90 target")
+@pytest.mark.skipif(_CC is not None and _CC < _TARGET_CC,
+                    reason=f"device compute capability below the {_TARGET} target")
 class TestDriverExecution:
     """Link-time-bound calls end-to-end: JIT-link the caller with its
     definition inputs and launch on real hardware.
@@ -1330,7 +1339,7 @@ class TestDriverExecution:
     def test_kernel_calling_device_function(self):
         # call_add_one chains two calls: out[i] = add_one(add_one(i)) = i + 2.
         data = _launch_linked(
-            [emit(call_add_one.module()), add_one.ptx(arch="sm_90")],
+            [emit(call_add_one.module()), add_one.ptx(arch=_TARGET)],
             "call_add_one",
             256 * 4,
         )
@@ -1344,8 +1353,8 @@ class TestDriverExecution:
         data = _launch_linked(
             [
                 emit(call_d2d_outer.module()),
-                d2d_outer.ptx(arch="sm_90"),
-                d2d_inner.ptx(arch="sm_90"),
+                d2d_outer.ptx(arch=_TARGET),
+                d2d_inner.ptx(arch=_TARGET),
             ],
             "call_d2d_outer",
             256 * 4,
@@ -1360,8 +1369,8 @@ class TestDriverExecution:
         data = _launch_linked(
             [
                 emit(call_two_variants.module()),
-                spec_scale_x2.ptx(arch="sm_90"),
-                spec_scale_x4.ptx(arch="sm_90"),
+                spec_scale_x2.ptx(arch=_TARGET),
+                spec_scale_x4.ptx(arch=_TARGET),
             ],
             "call_two_variants",
             256 * 4,
@@ -1376,8 +1385,8 @@ class TestDriverExecution:
         data = _launch_linked(
             [
                 emit(call_spec_outer.module()),
-                spec_outer.ptx(arch="sm_90"),
-                spec_inner_x5.ptx(arch="sm_90"),
+                spec_outer.ptx(arch=_TARGET),
+                spec_inner_x5.ptx(arch=_TARGET),
             ],
             "call_spec_outer",
             256 * 4,
@@ -1423,14 +1432,14 @@ class TestDriverExecution:
 
 
 @pytest.mark.skipif(_CC is None, reason="no CUDA device visible")
-@pytest.mark.skipif(_CC is not None and _CC < (9, 0),
-                    reason="device compute capability below the sm_90 target")
+@pytest.mark.skipif(_CC is not None and _CC < _TARGET_CC,
+                    reason=f"device compute capability below the {_TARGET} target")
 class TestBroadTypeExecution:
     """Runtime gates for the wider-scalar/void additions (compile + run)."""
 
     def test_u64_roundtrip(self):
         data = _launch_linked(
-            [emit(call_p4_add64.module()), p4_add64.ptx(arch="sm_90")],
+            [emit(call_p4_add64.module()), p4_add64.ptx(arch=_TARGET)],
             "call_p4_add64",
             256 * 8,
         )
@@ -1440,7 +1449,7 @@ class TestBroadTypeExecution:
 
     def test_s64_roundtrip(self):
         data = _launch_linked(
-            [emit(call_p4_neg64.module()), p4_neg64.ptx(arch="sm_90")],
+            [emit(call_p4_neg64.module()), p4_neg64.ptx(arch=_TARGET)],
             "call_p4_neg64",
             256 * 8,
         )
@@ -1450,7 +1459,7 @@ class TestBroadTypeExecution:
 
     def test_f64_roundtrip(self):
         data = _launch_linked(
-            [emit(call_p4_dmul.module()), p4_dmul.ptx(arch="sm_90")],
+            [emit(call_p4_dmul.module()), p4_dmul.ptx(arch=_TARGET)],
             "call_p4_dmul",
             256 * 8,
         )
@@ -1460,7 +1469,7 @@ class TestBroadTypeExecution:
 
     def test_f32_roundtrip(self):
         data = _launch_linked(
-            [emit(call_p4_fmul.module()), p4_fmul.ptx(arch="sm_90")],
+            [emit(call_p4_fmul.module()), p4_fmul.ptx(arch=_TARGET)],
             "call_p4_fmul",
             256 * 4,
         )
@@ -1472,7 +1481,7 @@ class TestBroadTypeExecution:
         # The kernel stores tid *before* calling the void function, so a
         # correct result proves the callseq was emitted and didn't clobber.
         data = _launch_linked(
-            [emit(call_add_two_void.module()), add_two_void.ptx(arch="sm_90")],
+            [emit(call_add_two_void.module()), add_two_void.ptx(arch=_TARGET)],
             "call_add_two_void",
             256 * 4,
         )
