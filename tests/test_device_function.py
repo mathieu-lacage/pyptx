@@ -1082,21 +1082,34 @@ class TestPtxas:
         assert result.returncode == 0, result.stderr
 
 
-def _gpu_available() -> bool:
-    """True when a CUDA driver context can be created (no third-party deps)."""
+def _device_cc() -> tuple[int, int] | None:
+    """(major, minor) of CUDA device 0, or None when none is visible."""
     try:
         libcuda = ctypes.CDLL("libcuda.so.1")
     except OSError:
-        return False
+        return None
     try:
         if libcuda.cuInit(0) != 0:
-            return False
+            return None
         dev = ctypes.c_int()
         if libcuda.cuDeviceGet(ctypes.byref(dev), 0) != 0:
-            return False
-        return True
+            return None
+        major, minor = ctypes.c_int(), ctypes.c_int()
+        # CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MAJOR = 75, _MINOR = 76
+        if libcuda.cuDeviceGetAttribute(ctypes.byref(major), 75, dev) != 0:
+            return None
+        if libcuda.cuDeviceGetAttribute(ctypes.byref(minor), 76, dev) != 0:
+            return None
+        return major.value, minor.value
     except Exception:
-        return False
+        return None
+
+
+def _gpu_available() -> bool:
+    return _device_cc() is not None
+
+
+_CC = _device_cc()
 
 
 def _launch_linked(inputs: list, name: str, nbytes: int) -> bytes:
@@ -1272,7 +1285,9 @@ class TestLink:
             link([emit(call_two_variants.module())], arch="sm_90")
 
 
-@pytest.mark.skipif(not _gpu_available(), reason="no CUDA device visible")
+@pytest.mark.skipif(_CC is None, reason="no CUDA device visible")
+@pytest.mark.skipif(_CC is not None and _CC < (9, 0),
+                    reason="device compute capability below the sm_90 target")
 class TestDriverExecution:
     """Link-time-bound calls end-to-end: JIT-link the caller with its
     definition inputs and launch on real hardware.
@@ -1372,7 +1387,9 @@ class TestDriverExecution:
             assert v == i + 2, f"lane {i}: {v}"
 
 
-@pytest.mark.skipif(not _gpu_available(), reason="no CUDA device visible")
+@pytest.mark.skipif(_CC is None, reason="no CUDA device visible")
+@pytest.mark.skipif(_CC is not None and _CC < (9, 0),
+                    reason="device compute capability below the sm_90 target")
 class TestBroadTypeExecution:
     """Runtime gates for the wider-scalar/void additions (compile + run)."""
 
