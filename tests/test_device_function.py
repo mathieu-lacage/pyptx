@@ -11,6 +11,7 @@ automatically when the toolchain / device is unavailable.
 """
 
 import ctypes
+import functools
 import glob
 import os
 import re
@@ -18,6 +19,7 @@ import shutil
 import struct
 import subprocess
 import sysconfig
+import tempfile
 from pathlib import Path
 
 import pytest
@@ -1236,6 +1238,34 @@ def _compile_cpp_definition(tmp_path, extra_flags: list) -> bytes:
     return out.read_bytes()
 
 
+@functools.lru_cache(maxsize=1)
+def _nvcc_host_pass_ok() -> bool:
+    """True when nvcc can compile a trivial translation unit with a
+    host pass. A host compiler newer than the toolkit supports breaks
+    it (gcc 16.2.1 + CUDA 13.5: '::exit' has not been declared) — an
+    environment problem, not a pyptx one, so callers skip.
+
+    nvcc preincludes <cuda_runtime.h> even for pure host input (see the
+    _CUDA_RUNTIME_STUB note below), so the probe exercises the same
+    header chain as the real compile; the stub keeps minimal installs
+    working.
+    """
+    if _nvcc is None:
+        return False
+    with tempfile.TemporaryDirectory() as d:
+        (Path(d) / "cuda_runtime.h").write_text(_CUDA_RUNTIME_STUB)
+        (Path(d) / "probe.cu").write_text(
+            '#include "cuda_runtime.h"\nint probe_host(void) { return 1; }\n'
+        )
+        r = subprocess.run(
+            [_nvcc, "-allow-unsupported-compiler", "-c",
+             str(Path(d) / "probe.cu"),
+             "-I", d, "-o", str(Path(d) / "probe.o")],
+            capture_output=True, text=True,
+        )
+        return r.returncode == 0
+
+
 @pytest.mark.skipif(not nvjitlink_available(), reason="libnvJitLink not available")
 class TestLink:
     """Offline linking through libnvJitLink — no GPU, no CUDA context.
@@ -1376,6 +1406,11 @@ class TestDriverExecution:
         """The same definition as an ``nvcc -dc`` object file — passed with
         an explicit ``"object"`` input kind (a relocatable object is ELF
         device code, not a cubin)."""
+        if not _nvcc_host_pass_ok():
+            pytest.skip(
+                "nvcc cannot compile a host translation unit (host compiler "
+                "newer than the toolkit supports)"
+            )
         def_obj = _compile_cpp_definition(tmp_path, ["-dc"])
         data = _launch_linked(
             [emit(call_add_one.module()), (def_obj, "object")],
