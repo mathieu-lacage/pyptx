@@ -44,6 +44,7 @@ from pyptx.specs import Tile, Layout
 from pyptx import reg
 from pyptx import smem
 from pyptx import ptx
+from pyptx import lineinfo
 
 def differentiable_kernel(forward_kernel, backward_kernel, **kwargs):
     """Wrap forward + backward pyptx kernels for ``torch.autograd``.
@@ -56,5 +57,5 @@ def differentiable_kernel(forward_kernel, backward_kernel, **kwargs):
 
 __all__ = [
     "kernel", "device_function", "DeviceFunction", "reg", "smem", "ptx", "intrinsic",
-    "Tile", "Layout", "differentiable_kernel", "detect_arch",
+    "Tile", "Layout", "differentiable_kernel", "detect_arch", "lineinfo",
 ]
