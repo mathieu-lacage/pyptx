@@ -66,7 +66,8 @@ import inspect
 import struct
 from typing import Any, Callable, Sequence
 
-from pyptx._trace import trace_scope
+from pyptx._trace import file_directives, trace_scope
+from pyptx.lineinfo import resolved as _resolve_lineinfo
 from pyptx.emitter import emit
 from pyptx.ir.nodes import (
     AddressSize,
@@ -368,6 +369,7 @@ class Kernel:
         extern_smem: bool | str = False,
         reqntid: tuple[int, ...] | None = None,
         raw_directives: Sequence[tuple[str, tuple]] | None = None,
+        lineinfo: bool | None = None,
     ) -> None:
         self._fn = fn
         self._arch = arch
@@ -385,6 +387,9 @@ class Kernel:
         self._extern_smem = extern_smem
         self._reqntid = reqntid
         self._raw_directives = raw_directives
+        # Line info switch (pyptx/lineinfo.py): None defers to
+        # PYPTX_LINEINFO / pyptx.lineinfo.enable() at trace time.
+        self._lineinfo = lineinfo
 
         # Split the signature into positional (tensor placeholders) and
         # keyword-only (template params).
@@ -660,6 +665,11 @@ class Kernel:
             ))
         if merged_shape_env:
             key_parts.append(tuple(sorted(merged_shape_env.items())))
+        # The resolved switch is part of the key: a module traced without
+        # line info is never reused for one that asks for it, and vice
+        # versa.
+        lineinfo = _resolve_lineinfo(self._lineinfo)
+        key_parts.append(lineinfo)
         key = tuple(key_parts)
         cached = self._cache.get(key)
         if cached is not None:
@@ -672,7 +682,11 @@ class Kernel:
 
         force_dynamic_trace = self._smem > 48 * 1024
         while True:
-            with trace_scope(ptx_version=self._version, target=self._arch) as ctx:
+            with trace_scope(
+                ptx_version=self._version,
+                target=self._arch,
+                lineinfo=lineinfo,
+            ) as ctx:
                 # If the user declared smem > 48KB, or a prior trace
                 # discovered that this kernel needs >48KB, activate
                 # dynamic mode BEFORE tracing so all smem allocs use
@@ -780,10 +794,12 @@ class Kernel:
                 from pyptx.device_function import _assert_distinct_signatures
 
                 _assert_distinct_signatures(device_functions)
+                file_table = dict(ctx.file_table)
                 break
 
-        # Build module directives: optionally prepend extern .shared
-        module_directives: list = []
+        # Build module directives: the .file table first (after the header,
+        # before the declarations), then optionally extern .shared
+        module_directives: list = list(file_directives(file_table))
         if self._extern_smem:
             from pyptx.ir.types import LinkingDirective as LD
             smem_name = self._extern_smem if isinstance(self._extern_smem, str) else "global_smem"
@@ -1406,6 +1422,7 @@ def kernel(
     extern_smem: bool | str = False,
     reqntid: tuple[int, ...] | None = None,
     raw_directives: Sequence[tuple[str, tuple]] | None = None,
+    lineinfo: bool | None = None,
 ) -> Kernel | Callable[[Callable], Kernel]:
     """Decorator to define a PTX kernel.
 
@@ -1450,6 +1467,7 @@ def kernel(
             extern_smem=extern_smem,
             reqntid=reqntid,
             raw_directives=raw_directives,
+            lineinfo=lineinfo,
         )
 
     if fn is not None:

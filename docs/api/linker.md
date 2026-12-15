@@ -68,7 +68,7 @@ Whether ``libnvJitLink`` can be loaded on this machine.
 - Kind: `function`
 
 ```python
-link(inputs, *, arch: 'str | None' = None) -> 'bytes'
+link(inputs, *, arch: 'str | None' = None, options: 'Sequence[str] | None' = None) -> 'bytes'
 ```
 
 JIT-link PTX sources and/or device images into one cubin image.
@@ -82,6 +82,9 @@ Args:
     arch: Target architecture, e.g. ``"sm_120"``. Detected from CUDA
         device 0 when omitted; required on machines without a visible
         device.
+    options: Extra nvJitLink options, e.g. ``["-lineinfo"]`` to keep the
+        ``.loc`` line tables of line-info modules in the linked cubin.
+        Appended after the ``-arch``.
 
 Returns:
     The linked cubin as bytes — pass it to ``cuModuleLoadData``.

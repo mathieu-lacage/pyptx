@@ -314,19 +314,17 @@ def loc(file_idx: int, line: int, col: int = 0) -> None:
 
 
 def file_(file_idx: int, filename: str) -> None:
-    """Emit a .file debug directive.
+    """Record a module-level .file debug directive.
 
-    Usage: ptx.file_(1, "kernel.py")  →  .file 1 "kernel.py"
+    The entry lands in the module's .file table, written after the header
+    and before the declarations at assembly time — not in the function
+    body, which ptxas rejects. A hand-written ptx.loc(file_idx, ...) in
+    the body refers to it.
+
+    Usage: ptx.file_(1, "task.py")
     """
     ctx = get_ctx()
-    ctx.emit(Instruction(
-        opcode=".file",
-        modifiers=(),
-        operands=(
-            ImmediateOperand(str(file_idx)),
-            LabelOperand(f'"{filename}"'),
-        ),
-    ))
+    ctx.file_table[filename] = file_idx
 
 
 def pragma(value: str) -> None:

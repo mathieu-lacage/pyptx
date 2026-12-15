@@ -48,6 +48,7 @@ import ctypes.util
 import glob
 import os
 import sysconfig
+from typing import Sequence
 
 # nvJitLinkInputType (values from nvJitLink.h, CUDA 12/13).
 _INPUT_TYPES = {
@@ -222,7 +223,12 @@ def _normalize_input(item) -> tuple[bytes, str]:
     )
 
 
-def link(inputs, *, arch: str | None = None) -> bytes:
+def link(
+    inputs,
+    *,
+    arch: str | None = None,
+    options: Sequence[str] | None = None,
+) -> bytes:
     """JIT-link PTX sources and/or device images into one cubin image.
 
     Args:
@@ -234,6 +240,13 @@ def link(inputs, *, arch: str | None = None) -> bytes:
         arch: Target architecture, e.g. ``"sm_120"``. Detected from CUDA
             device 0 when omitted; required on machines without a visible
             device.
+        options: Extra nvJitLink options, e.g. ``["-lineinfo"]`` to keep
+            the ``.loc`` line tables of line-info modules in the linked
+            cubin. The tables survive ptxas itself with or without its
+            ``--generate-line-info`` flag, and they survive the link
+            with no option too — pass ``-lineinfo`` anyway
+            (tests/test_lineinfo.py pins both). Options are
+            appended after the ``-arch``.
 
     Returns:
         The linked cubin as bytes — pass it to ``cuModuleLoadData``.
@@ -271,9 +284,11 @@ def link(inputs, *, arch: str | None = None) -> bytes:
     lib = _load_libnvjitlink()
     _bind(lib)
 
-    options = (ctypes.c_char_p * 1)(f"-arch={arch}".encode())
+    opts = [f"-arch={arch}".encode()]
+    opts.extend(o.encode() for o in (options or ()))
+    options_arr = (ctypes.c_char_p * len(opts))(*opts)
     handle = ctypes.c_void_p()
-    r = lib.nvJitLinkCreate(ctypes.byref(handle), 1, options)
+    r = lib.nvJitLinkCreate(ctypes.byref(handle), len(opts), options_arr)
     if r != 0:
         raise RuntimeError(f"pyptx.linker: nvJitLinkCreate failed ({r})")
     try:

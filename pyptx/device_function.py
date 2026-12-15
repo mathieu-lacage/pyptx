@@ -59,7 +59,8 @@ import os
 import re
 from typing import Any, Callable, Iterable
 
-from pyptx._trace import get_ctx, trace_scope
+from pyptx._trace import file_directives, get_ctx, trace_scope
+from pyptx.lineinfo import pinned_source, resolved as _resolve_lineinfo
 from pyptx.ir.nodes import (
     AddressOperand,
     AddressSize,
@@ -163,6 +164,7 @@ class DeviceFunction:
         return_type: PtxType | None,
         arch: str | None = None,
         version: tuple[int, int] | None = None,
+        lineinfo: bool | None = None,
     ) -> None:
         self._fn = fn
         self._name = fn.__name__
@@ -171,6 +173,7 @@ class DeviceFunction:
         self._return_type = return_type
         self._arch = arch
         self._version = version
+        self._lineinfo = lineinfo
         self._signature = inspect.signature(fn)
         self._positional_names: tuple[str, ...] = tuple(
             name
@@ -214,6 +217,12 @@ class DeviceFunction:
         )
 
         self._cached: Function | None = None
+        # The resolved switch the cached trace used: a trace made without
+        # line info is never reused for one that asks for it (§3.3).
+        self._cached_lineinfo: bool | None = None
+        # File table from the cached trace (path -> .file index), stashed
+        # next to _cached because the trace happens once.
+        self._file_table: dict[str, int] = {}
         # Device functions referenced by this one (populated by __call__
         # while the body is traced); they are declared .extern in this
         # function's exported module, never embedded.
@@ -346,6 +355,8 @@ class DeviceFunction:
         variant._template_values = merged
         variant._root = root
         variant._cached = None  # fresh trace slot
+        variant._cached_lineinfo = None  # fresh trace slot
+        variant._file_table = {}  # fresh trace slot
         variant._extern_refs = []  # fresh callee list
         variant._variants = {}  # unused on clones; memoization lives on root
         functools.update_wrapper(variant, self._fn)
@@ -475,12 +486,21 @@ class DeviceFunction:
         The node has ``is_entry=False`` and external (``.visible``) linkage.
         The frozen result is cached and safe to share across modules.
         """
-        if self._cached is not None:
+        lineinfo = _resolve_lineinfo(self._lineinfo)
+        if self._cached is not None and self._cached_lineinfo == lineinfo:
             return self._cached
 
         from pyptx import reg
 
-        with trace_scope() as ctx:
+        # pyptx generates the ld.param prologue and the st.param/ret
+        # epilogue; they have no line in the task code. Pin them to the
+        # def line so they profile like nvcc prologues do instead of
+        # taking the blame of the .ptx() call site.
+        def_code = self._fn.__code__
+        def_line = (os.path.abspath(def_code.co_filename),
+                    def_code.co_firstlineno)
+
+        with trace_scope(lineinfo=lineinfo) as ctx:
             ctx.trace_kind = "device_function"  # type: ignore[attr-defined]
             # Callees record their reference on this function via __call__.
             ctx.tracing_device_function = self  # type: ignore[attr-defined]
@@ -488,20 +508,21 @@ class DeviceFunction:
 
             params: list[Param] = []
             bound: list[Reg] = []
-            for i, dtype in enumerate(self._args):
-                param_ir_name = f"{self._name}_param_{i}"
-                params.append(Param(
-                    state_space=StateSpace.PARAM,
-                    type=_untyped_param_type(dtype),
-                    name=param_ir_name,
-                ))
-                r = reg.scalar(dtype)
-                ctx.emit(Instruction(
-                    opcode="ld",
-                    modifiers=(".param", dtype.ptx),
-                    operands=(RegisterOperand(r.name), AddressOperand(base=param_ir_name)),
-                ))
-                bound.append(r)
+            with pinned_source(def_line):
+                for i, dtype in enumerate(self._args):
+                    param_ir_name = f"{self._name}_param_{i}"
+                    params.append(Param(
+                        state_space=StateSpace.PARAM,
+                        type=_untyped_param_type(dtype),
+                        name=param_ir_name,
+                    ))
+                    r = reg.scalar(dtype)
+                    ctx.emit(Instruction(
+                        opcode="ld",
+                        modifiers=(".param", dtype.ptx),
+                        operands=(RegisterOperand(r.name), AddressOperand(base=param_ir_name)),
+                    ))
+                    bound.append(r)
 
             result = self._fn(*bound, **self._resolve_template())
 
@@ -542,11 +563,12 @@ class DeviceFunction:
                     type=_untyped_param_type(self._return_type),
                     name=retval_name,
                 ),)
-                ctx.emit(Instruction(
-                    opcode="st",
-                    modifiers=(".param", self._return_type.ptx),
-                    operands=(AddressOperand(base=retval_name), RegisterOperand(result.name)),
-                ))
+                with pinned_source(def_line):
+                    ctx.emit(Instruction(
+                        opcode="st",
+                        modifiers=(".param", self._return_type.ptx),
+                        operands=(AddressOperand(base=retval_name), RegisterOperand(result.name)),
+                    ))
             elif result is not None:
                 raise TypeError(
                     f"pyptx: device function {self._name!r} declares no "
@@ -554,8 +576,10 @@ class DeviceFunction:
                     f"nothing for void device functions"
                 )
 
-            ctx.emit(Instruction(opcode="ret"))
+            with pinned_source(def_line):
+                ctx.emit(Instruction(opcode="ret"))
             body = ctx.body()
+            self._file_table = dict(ctx.file_table)
 
         self._cached = Function(
             is_entry=False,
@@ -565,6 +589,7 @@ class DeviceFunction:
             body=body,
             linking=LinkingDirective.VISIBLE,
         )
+        self._cached_lineinfo = lineinfo
         return self._cached
 
     # -- References -----------------------------------------------------------
@@ -630,7 +655,9 @@ class DeviceFunction:
         ver = version or self._version or _default_version_for_arch(arch)
         definition = self.function()  # trace (cached); populates _extern_refs
         _assert_distinct_signatures(self._extern_refs)
-        directives: list[Any] = [
+        # .file table first: after the header, before the declarations.
+        directives: list[Any] = list(file_directives(self._file_table))
+        directives += [
             ref.extern_declaration() for ref in self._extern_refs
         ]
         directives.append(definition)
@@ -742,6 +769,7 @@ def device_function(
     *,
     arch: str | None = None,
     version: tuple[int, int] | None = None,
+    lineinfo: bool | None = None,
 ) -> Callable[[Callable], DeviceFunction]:
     """Decorate a Python function as a reusable PTX device function.
 
@@ -771,7 +799,10 @@ def device_function(
             return r
     """
     def decorator(fn: Callable) -> DeviceFunction:
-        return DeviceFunction(fn, args, return_type, arch=arch, version=version)
+        return DeviceFunction(
+            fn, args, return_type, arch=arch, version=version,
+            lineinfo=lineinfo,
+        )
     return decorator
 
 
