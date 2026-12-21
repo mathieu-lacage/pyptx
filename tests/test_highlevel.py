@@ -300,20 +300,23 @@ class TestControlFlow:
             labels = [s.name for s in ctx.statements if isinstance(s, Label)]
             assert labels == ["L", "L_end"]
 
-    def test_loop_without_a_name_takes_a_fresh_label(self):
-        """The synthesized form: $_loop_N on entry and $_loop_N_end for a break."""
-        from pyptx.ir.nodes import Label
+    def test_from_infers_the_dtype_of_a_typed_source(self):
+        """A Reg source carries its dtype; from_ samples the timer into a register once."""
+        with trace_scope() as ctx:
+            start = reg.from_(ptx.special.globaltimer())
+            assert len(ctx.statements) == 1
+            assert ctx.statements[0].opcode == "mov"
+            assert ctx.statements[0].modifiers == (".u64",)
+            assert ctx.statements[0].operands[1].name == "%globaltimer"
 
         with trace_scope() as ctx:
-            done = reg.scalar(pred)
-            r = reg.array(b32, 1)
-            with ptx.loop() as tiles:
-                ptx.mov(b32, r[0], 1)
-                tiles.break_(pred=done)
-            insts = [s for s in ctx.statements if hasattr(s, "opcode")]
-            assert insts[1].operands[0].name == "$_loop_0_end"
-            labels = [s.name for s in ctx.statements if isinstance(s, Label)]
-            assert labels == ["$_loop_0", "$_loop_0_end"]
+            x = reg.from_(ptx.special.ctaid.x())
+            assert ctx.statements[0].modifiers == (".u32",)
+            assert ctx.statements[0].operands[1].name == "%ctaid.x"
+
+        with pytest.raises(TypeError, match="takes a dtype"):
+            with trace_scope():
+                reg.from_("smem")
 
     def test_loop_without_a_name_takes_a_fresh_label(self):
         """The synthesized form: $_loop_N on entry and $_loop_N_end for a break."""

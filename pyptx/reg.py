@@ -534,7 +534,7 @@ def scalar(
     return reg
 
 
-def from_(src: Any, dtype: PtxType) -> Reg:
+def from_(src: Any, dtype: PtxType | None = None) -> Reg:
     """Allocate ``dtype`` and emit a single ``mov`` from ``src``.
 
     This is the common prologue/helper pattern for special registers and
@@ -542,9 +542,18 @@ def from_(src: Any, dtype: PtxType) -> Reg:
 
         tid = reg.from_(ptx.special.tid.x(), u32)
         smem_base = reg.from_("smem", u32)
+
+    A ``src`` that is a ``Reg`` carries its own dtype, which ``from_``
+    takes when ``dtype`` is omitted:
+
+        start = reg.from_(ptx.special.globaltimer())
     """
     from pyptx._trace import get_ctx
 
+    if dtype is None:
+        if not isinstance(src, Reg):
+            raise TypeError(f"reg.from_ takes a dtype when src is {type(src).__name__}")
+        dtype = src.dtype
     ctx = get_ctx()
     out = scalar(dtype)
     rhs = LabelOperand(src) if isinstance(src, str) else _to_reg_operand(src)
