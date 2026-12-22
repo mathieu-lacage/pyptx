@@ -801,7 +801,7 @@ def loop(label_name: str | None = None, *, pred: "Reg | NegPred | None" = None) 
     The label is emitted on entry, and a conditional backward branch
     is emitted on exit. The body goes inside the ``with`` block. A label
     that names itself keeps that name; one that omits it takes a fresh
-    ``$_loop_N``.
+    ``$_do_N``.
 
     Usage::
 
@@ -863,8 +863,9 @@ def while_do(label_name: str | None = None, *, pred: Reg) -> Generator[Loop, Non
     checked before each pass, and a false one skips the body entirely. The predicate is a positive register; a
     caller with an inverted condition computes it with setp first.
 
-    The context manager yields a ``Loop`` handle, whose ``break_()`` leaves the loop from its middle — the exit
-    label lands after the loop's back edge, and only when a break ran.
+    The context manager yields a ``Loop`` handle, whose ``break_()`` leaves the loop from its middle. Unlike
+    do_while(), the ``<label>_end`` label is emitted unconditionally — the entry guard branches to it whether
+    or not a break ran.
     """
     if isinstance(pred, NegPred):
         raise TypeError("while_do takes a positive predicate; compute the negation with setp")
@@ -872,13 +873,11 @@ def while_do(label_name: str | None = None, *, pred: Reg) -> Generator[Loop, Non
     if label_name is None:
         label_name = ctx.fresh_label("while")
     handle = Loop(label_name)
-    end_label = Label(name=f"{label_name}_end")
     _emit("bra", (), (LabelOperand(f"{label_name}_end"),), pred=~pred)
     ctx.emit(Label(name=label_name))
     yield handle
     _emit("bra", (), (LabelOperand(label_name),), pred=pred)
-    ctx.emit(end_label)
-
+    ctx.emit(Label(name=f"{label_name}_end"))
 
 
 

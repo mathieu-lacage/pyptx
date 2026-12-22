@@ -319,7 +319,7 @@ class TestControlFlow:
                 reg.from_("smem")
 
     def test_loop_without_a_name_takes_a_fresh_label(self):
-        """The synthesized form: $_loop_N on entry and $_loop_N_end for a break."""
+        """The synthesized form: $_do_N on entry and $_do_N_end for a break."""
         from pyptx.ir.nodes import Label
 
         with trace_scope() as ctx:
@@ -517,6 +517,20 @@ class TestControlFlow:
             assert insts[2].operands[0].name == "wd"
             labels = [s.name for s in ctx.statements if isinstance(s, Label)]
             assert labels == ["wd", "wd_end"]
+
+        # The guard renders: its target is a LabelOperand, not a bare Label node.
+        @kernel
+        def guard_renders():
+            more = reg.scalar(pred)
+            r = reg.array(b32, 1)
+            with while_do("wd", pred=more):
+                ptx.mov(b32, r[0], 1)
+
+        text = guard_renders.ptx()
+        guard = next(line for line in text.splitlines() if "bra wd_end;" in line)
+        assert guard.lstrip().startswith("@!")
+        assert "bra wd;" in text
+        assert "wd_end:" in text
 
 
 class TestKernel:
