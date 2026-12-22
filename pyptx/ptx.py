@@ -873,38 +873,12 @@ def while_do(label_name: str | None = None, *, pred: Reg) -> Generator[Loop, Non
         label_name = ctx.fresh_label("while")
     handle = Loop(label_name)
     end_label = Label(name=f"{label_name}_end")
-    ctx.emit(Instruction(
-        opcode="bra",
-        operands=(end_label,),
-        predicate=Predicate(register=pred.name, negated=True),
-    ))
+    _emit("bra", (), (LabelOperand(f"{label_name}_end"),), pred=~pred)
     ctx.emit(Label(name=label_name))
     yield handle
     _emit("bra", (), (LabelOperand(label_name),), pred=pred)
     ctx.emit(end_label)
 
-do_while = loop
-"""The do-while form of loop(): the body runs before the predicate's first check, so a caller whose condition is
-computed at the body's end — a worker's remaining rows, a GEMM's remaining steps — states the loop this way."""
-
-
-@contextmanager
-def while_do(label_name: str, *, pred: Reg) -> Generator[None, None, None]:
-    """
-    Emit a true while: ``@!pred bra label_end; label: [body] @pred bra label; label_end:`` — the predicate is
-    checked before each pass, and a false one skips the body entirely. The predicate is a positive register; a
-    caller with an inverted condition computes it with setp first.
-    """
-    ctx = get_ctx()
-    ctx.emit(Instruction(
-        opcode="bra",
-        operands=(LabelOperand(f"{label_name}_end"),),
-        predicate=Predicate(register=pred.name, negated=True),
-    ))
-    ctx.emit(Label(name=label_name))
-    yield
-    _emit("bra", (), (LabelOperand(label_name),), pred=pred)
-    ctx.emit(Label(name=f"{label_name}_end"))
 
 
 
