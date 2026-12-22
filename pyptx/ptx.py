@@ -665,6 +665,30 @@ def loop(label_name: str, *, pred: "Reg | NegPred | None" = None) -> Generator[N
     else:
         _emit("bra", (".uni",), (LabelOperand(label_name),))
 
+do_while = loop
+"""The do-while form of loop(): the body runs before the predicate's first check, so a caller whose condition is
+computed at the body's end — a worker's remaining rows, a GEMM's remaining steps — states the loop this way."""
+
+
+@contextmanager
+def while_do(label_name: str, *, pred: Reg) -> Generator[None, None, None]:
+    """
+    Emit a true while: ``@!pred bra label_end; label: [body] @pred bra label; label_end:`` — the predicate is
+    checked before each pass, and a false one skips the body entirely. The predicate is a positive register; a
+    caller with an inverted condition computes it with setp first.
+    """
+    ctx = get_ctx()
+    ctx.emit(Instruction(
+        opcode="bra",
+        operands=(LabelOperand(f"{label_name}_end"),),
+        predicate=Predicate(register=pred.name, negated=True),
+    ))
+    ctx.emit(Label(name=label_name))
+    yield
+    _emit("bra", (), (LabelOperand(label_name),), pred=pred)
+    ctx.emit(Label(name=f"{label_name}_end"))
+
+
 
 class PipelineState:
     """Loop-carried stage cursor + phase bit for ring-buffered pipelines.
