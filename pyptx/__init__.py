@@ -19,6 +19,7 @@ Typical usage:
 
 ```python
 from pyptx import kernel, reg, smem, ptx, Tile, Layout
+from pyptx.ptx import do_while, while_do
 from pyptx.types import bf16, f32, u32
 
 @kernel(arch="sm_90a")
@@ -57,5 +58,6 @@ def differentiable_kernel(forward_kernel, backward_kernel, **kwargs):
 
 __all__ = [
     "kernel", "device_function", "DeviceFunction", "reg", "smem", "ptx", "intrinsic",
+    "do_while", "while_do",
     "Tile", "Layout", "differentiable_kernel", "detect_arch", "lineinfo",
 ]

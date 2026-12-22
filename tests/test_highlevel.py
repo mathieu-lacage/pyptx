@@ -329,9 +329,9 @@ class TestControlFlow:
                 ptx.mov(b32, r[0], 1)
                 tiles.break_(pred=done)
             insts = [s for s in ctx.statements if hasattr(s, "opcode")]
-            assert insts[1].operands[0].name == "$_loop_0_end"
+            assert insts[1].operands[0].name == "$_do_0_end"
             labels = [s.name for s in ctx.statements if isinstance(s, Label)]
-            assert labels == ["$_loop_0", "$_loop_0_end"]
+            assert labels == ["$_do_0", "$_do_0_end"]
 
     def test_loop_without_break_keeps_its_ptx(self):
         """No break, no end label: the loop emits only its own label."""
