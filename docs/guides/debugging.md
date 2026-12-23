@@ -149,6 +149,69 @@ cuobjdump -ptx original.cubin > original.ptx
 python -m pyptx.codegen original.ptx --sugar > port.py
 ```
 
+## Profiling with ncu
+
+`ncu`'s source view and `compute-sanitizer`'s reports point at PTX
+instructions. Line info makes them point at the **Python line that
+emitted each instruction** instead. One switch, off by default:
+
+```python
+@kernel(arch="sm_90a", lineinfo=True)
+def task_rmsnorm(desc, smem, tile): ...
+```
+
+or for a whole process: `PYPTX_LINEINFO=1`, or
+`pyptx.lineinfo.enable()` in code. The traced module then carries a
+module-level `.file` table and a `.loc` before each instruction whose
+source line changed; with the switch off the output is byte-identical to
+a trace without it.
+
+**Helper layers.** The blame lands on the first frame outside pyptx (and
+the standard library). pyptx's own generated instructions — a device
+function's `ld.param` prologue and `st.param`/`ret` epilogue — attribute
+to the function's `def` line, the way nvcc attributes a prologue. If
+your project has its own layer above the raw DSL — mma fragments,
+reductions — skip it so the task line that *called* the helper takes
+the blame, not the helper's body:
+
+```python
+import pyptx.lineinfo
+pyptx.lineinfo.skip_modules(["emk.ptx"])
+```
+
+**The flags.** `ptxas --generate-line-info` keeps the tables in the
+cubin, and `nvJitLink` needs `-lineinfo` on the link — pyptx's link
+takes an options list. (The tables survive both with and without
+their flags — pass them anyway.)
+
+```python
+from pyptx.linker import link
+
+cubin = link([caller_ptx, callee_ptx], arch="sm_120",
+             options=["-lineinfo"])
+```
+
+**Check the result** without a profiler — the SASS names the Python file
+and line per instruction:
+
+```bash
+ptxas -arch=sm_90a --generate-line-info -c -o k.cubin k.ptx
+nvdisasm --print-line-info k.cubin | grep '## File'
+#       //## File "/home/you/proj/task_rmsnorm.py", line 42
+```
+
+**The profiler run:** build with line info, then
+
+```bash
+sudo -n /usr/local/cuda/bin/ncu --set full --import-source yes python my_script.py
+```
+
+The report's *Source* page lists the Python file with per-line SASS
+counts. Kernels linked from separate cubins (`.extern .func` device
+functions) keep their lines through the link when `-lineinfo` was
+passed; a build cache keyed on the PTX text needs nothing else — the
+line-info switch changes the text, which changes the cache key.
+
 ## When in doubt
 
 - Run correctness at the smallest shape that exercises the feature.

@@ -21,6 +21,8 @@ corrupt a kernel. Perf wins still require ptxas/GPU validation.
 
 from __future__ import annotations
 
+from dataclasses import replace
+
 from pyptx.ir.nodes import (
     Instruction,
     ImmediateOperand,
@@ -1218,6 +1220,66 @@ def _hoist_declarations(statements: list[Statement]) -> list[Statement]:
     return decls + rest
 
 
+def _loc_stmt(texts: tuple[str, str, str]) -> Instruction:
+    return Instruction(
+        opcode=".loc",
+        modifiers=(),
+        operands=tuple(ImmediateOperand(t) for t in texts),
+    )
+
+
+def _fold_locs(statements: list[Statement]):
+    """Merge each .loc statement into the Instruction it precedes.
+
+    Passes reorder, clone and drop Instructions; a .loc carried as a
+    standalone statement would be separated from the instruction it
+    describes. Folded into the node it travels
+    with the instruction — dataclasses.replace() keeps it, DCE drops it
+    with its dead instruction, list scheduling moves it — and
+    _unfold_locs restores the statement form afterwards.
+
+    Returns None when the body holds no foldable .loc, so callers can
+    skip the unfold and keep the original list object.
+    """
+    out: list[Statement] = []
+    pending: tuple[str, str, str] | None = None
+    changed = False
+    for s in statements:
+        if isinstance(s, Instruction) and s.opcode == ".loc" \
+                and len(s.operands) == 3 \
+                and all(isinstance(op, ImmediateOperand) for op in s.operands):
+            pending = tuple(op.text for op in s.operands)
+            changed = True
+            continue
+        if pending is not None:
+            if isinstance(s, Instruction) and s.opcode != ".loc":
+                out.append(replace(s, loc=pending))
+                pending = None
+                changed = True
+                continue
+            # A label, declaration or another .loc intervenes: the .loc
+            # stays standalone, in place.
+            out.append(_loc_stmt(pending))
+            pending = None
+        out.append(s)
+    if pending is not None:
+        out.append(_loc_stmt(pending))
+    return out if changed else None
+
+
+def _unfold_locs(statements: list[Statement]) -> list[Statement]:
+    """Restore folded .loc attributions to standalone statements, each
+    immediately in front of its instruction."""
+    out: list[Statement] = []
+    for s in statements:
+        if isinstance(s, Instruction) and s.loc is not None:
+            out.append(_loc_stmt(s.loc))
+            out.append(replace(s, loc=None))
+        else:
+            out.append(s)
+    return out
+
+
 def optimize_body(statements, level: int = 1, passes=None, force: bool = False) -> list[Statement]:
     """Run the optimization pipeline on one function body.
 
@@ -1257,6 +1319,11 @@ def optimize_body(statements, level: int = 1, passes=None, force: bool = False) 
         return statements
 
     out = list(statements)
+    # Fold .loc statements into their instructions so every pass carries
+    # the attribution along (§3.4); unfolded back into statements below.
+    stripped = _fold_locs(out)
+    if stripped is not None:
+        out = stripped
     for name in passes:
         fn = registry.get(name)
         if fn is None:
@@ -1280,6 +1347,8 @@ def optimize_body(statements, level: int = 1, passes=None, force: bool = False) 
     # (which requires declare-before-use) accepts the result.
     if out is not statements:
         out = _hoist_declarations(out)
+    if stripped is not None:
+        out = _unfold_locs(out)
     return out
 
 

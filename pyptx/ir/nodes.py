@@ -205,6 +205,14 @@ class Instruction:
     operands: tuple[Operand, ...] = ()
     predicate: Predicate | None = None
     formatting: FormattingInfo | None = None
+    # Source attribution folded into the node by the optimizer:
+    # the (file_idx, line, col) operand texts of
+    # a .loc statement that preceded this instruction. The optimizer folds
+    # a .loc into the node so the attribution travels with the instruction
+    # through reordering/cloning passes, and unfolds it back into a
+    # statement afterwards; the emitter renders it as a .loc line in front
+    # of the instruction. None in ordinary IR.
+    loc: tuple[str, str, str] | None = None
 
 
 @dataclass(frozen=True)
@@ -332,8 +340,14 @@ Statement = Union[
     Comment, BlankLine, RawLine, Block, IntrinsicScope,
 ]
 
-# Directive union: anything at module level.
-Directive = Union["Function", VarDecl, PragmaDirective, Comment, BlankLine, RawLine]
+# Directive union: anything at module level. Instruction covers the
+# module-level debug directives (.file, .loc, .section) — the parser
+# produces them from nvcc output, and the module assembler writes the
+# .file table there (ptxas rejects a .file inside a function body).
+Directive = Union[
+    "Function", VarDecl, PragmaDirective, Comment, BlankLine, RawLine,
+    Instruction,
+]
 
 
 @dataclass(frozen=True)

@@ -89,10 +89,37 @@ def _emit_address_size(a: AddressSize) -> str:
 # Top-level directives
 # ---------------------------------------------------------------------------
 
+# Debug directives with space-separated operands and no trailing semicolon
+# (the form ptxas accepts; mirrors parser._SPACE_SEPARATED_DIRECTIVES).
+_SPACE_SEPARATED_OPCODES = frozenset({".file", ".loc", ".section"})
+
+
+def _emit_space_separated(inst: Instruction, *, module_level: bool) -> str:
+    """Render .file/.loc/.section-style directives.
+
+    Operands join with spaces (not commas) and no trailing semicolon:
+    ``.file 1 "task.py"``, ``.loc 1 42 0``. A formatting.raw_line wins,
+    preserving the parsed text verbatim.
+    """
+    fmt = inst.formatting
+    if fmt and fmt.raw_line is not None:
+        return fmt.raw_line
+    if module_level:
+        indent = ""
+    else:
+        indent = fmt.indent if fmt else "\t"
+    parts = [inst.opcode + "".join(inst.modifiers)]
+    parts.extend(_emit_operand(op) for op in inst.operands)
+    trailing = fmt.trailing if fmt else ""
+    return indent + " ".join(parts) + trailing
+
+
 def _emit_directive(d: Directive) -> str:
     match d:
         case Function():
             return _emit_function(d)
+        case Instruction():
+            return _emit_space_separated(d, module_level=True)
         case VarDecl():
             return _emit_var_decl_toplevel(d)
         case PragmaDirective():
@@ -271,6 +298,9 @@ def _emit_statement(s: Statement) -> str:
 
 
 def _emit_instruction(inst: Instruction) -> str:
+    if inst.opcode in _SPACE_SEPARATED_OPCODES:
+        return _emit_space_separated(inst, module_level=False)
+
     indent = "\t"
     if inst.formatting:
         indent = inst.formatting.indent
@@ -306,7 +336,12 @@ def _emit_instruction(inst: Instruction) -> str:
     if inst.formatting and inst.formatting.trailing:
         trailing = inst.formatting.trailing
 
-    return line + trailing
+    line = line + trailing
+    if inst.loc is not None:
+        # Folded .loc attribution (§3.4): rendered in front of the
+        # instruction it describes, space-separated, no semicolon.
+        return f"{indent}.loc {' '.join(inst.loc)}\n{line}"
+    return line
 
 
 def _emit_predicate(p: Predicate) -> str:

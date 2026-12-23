@@ -65,7 +65,7 @@ The emitted PTX conventions match what NVCC produces:
 - Kind: `class`
 
 ```python
-class DeviceFunction(fn: 'Callable', args: 'tuple[PtxType, ...]', return_type: 'PtxType | None', arch: 'str | None' = None, version: 'tuple[int, int] | None' = None) -> 'None'
+class DeviceFunction(fn: 'Callable', args: 'tuple[PtxType, ...]', return_type: 'PtxType | None', arch: 'str | None' = None, version: 'tuple[int, int] | None' = None, lineinfo: 'bool | None' = None) -> 'None'
 ```
 
 A traced PTX device function. Create with :func:`device_function`.
@@ -165,7 +165,7 @@ Args:
 - Kind: `function`
 
 ```python
-device_function(args: 'tuple[PtxType, ...]', return_type: 'PtxType | None' = None, *, arch: 'str | None' = None, version: 'tuple[int, int] | None' = None) -> 'Callable[[Callable], DeviceFunction]'
+device_function(args: 'tuple[PtxType, ...]', return_type: 'PtxType | None' = None, *, arch: 'str | None' = None, version: 'tuple[int, int] | None' = None, lineinfo: 'bool | None' = None) -> 'Callable[[Callable], DeviceFunction]'
 ```
 
 Decorate a Python function as a reusable PTX device function.
@@ -181,6 +181,9 @@ Args:
     return_type: scalar PtxType of the return value, or None for void.
     arch: optional default target for external-use export (e.g. "sm_120").
     version: optional PTX ISA version override for external-use export.
+    lineinfo: turn on line info (.file table + .loc per changed source
+        line) for this function's modules; None defers to
+        PYPTX_LINEINFO / pyptx.lineinfo.enable().
 
 Keyword-only parameters in the decorated function's signature are
 template parameters, pinned with :meth:`DeviceFunction.specialize`.
