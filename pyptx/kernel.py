@@ -66,7 +66,8 @@ import inspect
 import struct
 from typing import Any, Callable, Sequence
 
-from pyptx._trace import trace_scope
+from pyptx._trace import file_directives, trace_scope
+from pyptx.lineinfo import resolved as _resolve_lineinfo
 from pyptx.emitter import emit
 from pyptx.ir.nodes import (
     AddressSize,
@@ -332,6 +333,24 @@ def _default_version_for_arch(arch: str) -> tuple[int, int]:
     return (8, 5)
 
 
+def _unresolved_externs(module: Module) -> tuple[str, ...]:
+    """Names the module declares ``.extern .func`` but never defines.
+
+    Such a module is not loadable: the definitions must be linked in first
+    (pyptx.linker). Used to fail launches with the missing names instead of
+    a cryptic ptxas / driver error.
+    """
+    declared: set[str] = set()
+    defined: set[str] = set()
+    for d in module.directives:
+        if isinstance(d, Function):
+            if d.linking is LinkingDirective.EXTERN and not d.body:
+                declared.add(d.name)
+            else:
+                defined.add(d.name)
+    return tuple(sorted(declared - defined))
+
+
 class Kernel:
     """A traced PTX kernel. Wraps a Python function that uses ptx.* calls."""
 
@@ -350,6 +369,7 @@ class Kernel:
         extern_smem: bool | str = False,
         reqntid: tuple[int, ...] | None = None,
         raw_directives: Sequence[tuple[str, tuple]] | None = None,
+        lineinfo: bool | None = None,
     ) -> None:
         self._fn = fn
         self._arch = arch
@@ -367,6 +387,9 @@ class Kernel:
         self._extern_smem = extern_smem
         self._reqntid = reqntid
         self._raw_directives = raw_directives
+        # Line info switch (pyptx/lineinfo.py): None defers to
+        # PYPTX_LINEINFO / pyptx.lineinfo.enable() at trace time.
+        self._lineinfo = lineinfo
 
         # Split the signature into positional (tensor placeholders) and
         # keyword-only (template params).
@@ -642,6 +665,11 @@ class Kernel:
             ))
         if merged_shape_env:
             key_parts.append(tuple(sorted(merged_shape_env.items())))
+        # The resolved switch is part of the key: a module traced without
+        # line info is never reused for one that asks for it, and vice
+        # versa.
+        lineinfo = _resolve_lineinfo(self._lineinfo)
+        key_parts.append(lineinfo)
         key = tuple(key_parts)
         cached = self._cache.get(key)
         if cached is not None:
@@ -654,7 +682,11 @@ class Kernel:
 
         force_dynamic_trace = self._smem > 48 * 1024
         while True:
-            with trace_scope(ptx_version=self._version, target=self._arch) as ctx:
+            with trace_scope(
+                ptx_version=self._version,
+                target=self._arch,
+                lineinfo=lineinfo,
+            ) as ctx:
                 # If the user declared smem > 48KB, or a prior trace
                 # discovered that this kernel needs >48KB, activate
                 # dynamic mode BEFORE tracing so all smem allocs use
@@ -751,10 +783,23 @@ class Kernel:
                     linking=LinkingDirective.VISIBLE,
                     directives=tuple(func_directives),
                 )
+
+                # Device functions referenced during this trace (internal
+                # calls): only their names are needed — the module declares
+                # them .extern and the definitions are supplied at link
+                # time, never embedded.
+                device_functions = tuple(dict.fromkeys(
+                    getattr(ctx, "device_functions", ()) or (),
+                ))
+                from pyptx.device_function import _assert_distinct_signatures
+
+                _assert_distinct_signatures(device_functions)
+                file_table = dict(ctx.file_table)
                 break
 
-        # Build module directives: optionally prepend extern .shared
-        module_directives: list = []
+        # Build module directives: the .file table first (after the header,
+        # before the declarations), then optionally extern .shared
+        module_directives: list = list(file_directives(file_table))
         if self._extern_smem:
             from pyptx.ir.types import LinkingDirective as LD
             smem_name = self._extern_smem if isinstance(self._extern_smem, str) else "global_smem"
@@ -776,6 +821,12 @@ class Kernel:
                 alignment=128,
                 linking=LD.EXTERN,
             ))
+        # Device functions called by this kernel are referenced, not
+        # embedded: emit .extern .func declarations so every call has a
+        # prototype (definitions are provided at link time). The .entry
+        # stays last.
+        for df in device_functions:
+            module_directives.append(df.extern_declaration())
         module_directives.append(func)
 
         module = Module(
@@ -1101,6 +1152,22 @@ class Kernel:
             # the kernel body (A.shape[1] works at trace time).
             module = self._trace(_shape_env=shape_env, **template_kwargs)
             ptx_source = self._emit_optimized(module)
+            # A module that only *references* device functions cannot be
+            # whole-program compiled or loaded: the definitions are missing
+            # by design. Name them here rather than letting a cryptic
+            # ptxas / driver error surface from deep inside the runtime.
+            unresolved = _unresolved_externs(module)
+            if unresolved:
+                raise RuntimeError(
+                    f"pyptx: kernel {self._fn.__name__!r} references device "
+                    f"function(s) {', '.join(repr(n) for n in unresolved)} "
+                    f"whose definitions are not in its module. Link caller "
+                    f"and definitions first — cubin = "
+                    f"pyptx.linker.link([kernel.ptx(...), *definition_"
+                    f"modules], arch=...) — and load the result with "
+                    f"cuModuleLoadData yourself; the jax/torch launch paths "
+                    f"do not support linked images yet."
+                )
             grid_tuple = self._resolve_grid(shape_env)
 
             # TMA tensors the body called `.tma_desc()` on, in order.
@@ -1355,6 +1422,7 @@ def kernel(
     extern_smem: bool | str = False,
     reqntid: tuple[int, ...] | None = None,
     raw_directives: Sequence[tuple[str, tuple]] | None = None,
+    lineinfo: bool | None = None,
 ) -> Kernel | Callable[[Callable], Kernel]:
     """Decorator to define a PTX kernel.
 
@@ -1399,6 +1467,7 @@ def kernel(
             extern_smem=extern_smem,
             reqntid=reqntid,
             raw_directives=raw_directives,
+            lineinfo=lineinfo,
         )
 
     if fn is not None:

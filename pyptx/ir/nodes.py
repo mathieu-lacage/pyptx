@@ -205,6 +205,14 @@ class Instruction:
     operands: tuple[Operand, ...] = ()
     predicate: Predicate | None = None
     formatting: FormattingInfo | None = None
+    # Source attribution folded into the node by the optimizer:
+    # the (file_idx, line, col) operand texts of
+    # a .loc statement that preceded this instruction. The optimizer folds
+    # a .loc into the node so the attribution travels with the instruction
+    # through reordering/cloning passes, and unfolds it back into a
+    # statement afterwards; the emitter renders it as a .loc line in front
+    # of the instruction. None in ordinary IR.
+    loc: tuple[str, str, str] | None = None
 
 
 @dataclass(frozen=True)
@@ -212,6 +220,22 @@ class Label:
     """label_name: — a branch target label."""
 
     name: str
+    formatting: FormattingInfo | None = None
+
+
+@dataclass(frozen=True)
+class BranchTargets:
+    """ts: .branchtargets $L0, $L1, $L2; — the target list of a brx.idx.
+
+    Sits inside a function body, before its use by a ``brx.idx``
+    instruction: the list symbol (name) is the brx's second operand and
+    the labels are branch-target labels in the same function. An index
+    outside the list is undefined behaviour at the PTX level, so
+    higher-level wrappers (pyptx switch/dispatch) guard it.
+    """
+
+    name: str
+    labels: tuple[str, ...]
     formatting: FormattingInfo | None = None
 
 
@@ -312,12 +336,18 @@ class FunctionDirective:
 
 # Statement union: anything that can appear in a function body.
 Statement = Union[
-    Instruction, Label, RegDecl, VarDecl, PragmaDirective,
+    Instruction, Label, BranchTargets, RegDecl, VarDecl, PragmaDirective,
     Comment, BlankLine, RawLine, Block, IntrinsicScope,
 ]
 
-# Directive union: anything at module level.
-Directive = Union["Function", VarDecl, PragmaDirective, Comment, BlankLine, RawLine]
+# Directive union: anything at module level. Instruction covers the
+# module-level debug directives (.file, .loc, .section) — the parser
+# produces them from nvcc output, and the module assembler writes the
+# .file table there (ptxas rejects a .file inside a function body).
+Directive = Union[
+    "Function", VarDecl, PragmaDirective, Comment, BlankLine, RawLine,
+    Instruction,
+]
 
 
 @dataclass(frozen=True)

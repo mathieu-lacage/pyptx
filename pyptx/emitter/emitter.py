@@ -12,6 +12,7 @@ from pyptx.ir.nodes import (
     AddressSize,
     BlankLine,
     Block,
+    BranchTargets,
     Comment,
     Directive,
     Function,
@@ -88,10 +89,37 @@ def _emit_address_size(a: AddressSize) -> str:
 # Top-level directives
 # ---------------------------------------------------------------------------
 
+# Debug directives with space-separated operands and no trailing semicolon
+# (the form ptxas accepts; mirrors parser._SPACE_SEPARATED_DIRECTIVES).
+_SPACE_SEPARATED_OPCODES = frozenset({".file", ".loc", ".section"})
+
+
+def _emit_space_separated(inst: Instruction, *, module_level: bool) -> str:
+    """Render .file/.loc/.section-style directives.
+
+    Operands join with spaces (not commas) and no trailing semicolon:
+    ``.file 1 "task.py"``, ``.loc 1 42 0``. A formatting.raw_line wins,
+    preserving the parsed text verbatim.
+    """
+    fmt = inst.formatting
+    if fmt and fmt.raw_line is not None:
+        return fmt.raw_line
+    if module_level:
+        indent = ""
+    else:
+        indent = fmt.indent if fmt else "\t"
+    parts = [inst.opcode + "".join(inst.modifiers)]
+    parts.extend(_emit_operand(op) for op in inst.operands)
+    trailing = fmt.trailing if fmt else ""
+    return indent + " ".join(parts) + trailing
+
+
 def _emit_directive(d: Directive) -> str:
     match d:
         case Function():
             return _emit_function(d)
+        case Instruction():
+            return _emit_space_separated(d, module_level=True)
         case VarDecl():
             return _emit_var_decl_toplevel(d)
         case PragmaDirective():
@@ -135,6 +163,22 @@ def _emit_function(f: Function) -> str:
     else:
         header += f".func {f.name}"
 
+    # Declaration (no body): NVCC rdc layout — header line, then the
+    # parameter list on its own lines (bare "()" when there are none),
+    # then a lone ';'.
+    if f.linking is LinkingDirective.EXTERN and not f.body:
+        parts.append(header)
+        if f.params:
+            parts.append("(")
+            for i, p in enumerate(f.params):
+                suffix = "," if i < len(f.params) - 1 else ""
+                parts.append(f"\t{_emit_param(p)}{suffix}")
+            parts.append(")")
+        else:
+            parts.append("()")
+        parts.append(";")
+        return "\n".join(parts)
+
     # Parameters
     if f.params:
         header += "(\n"
@@ -171,9 +215,10 @@ def _emit_param(p: Param) -> str:
 
     parts.append(p.type.ptx)
 
-    if p.ptr_state_space is not None:
+    if p.ptr_state_space is not None or p.ptr_alignment is not None:
         parts.append(".ptr")
-        parts.append(p.ptr_state_space.ptx)
+        if p.ptr_state_space is not None:
+            parts.append(p.ptr_state_space.ptx)
         if p.ptr_alignment is not None:
             parts.append(f".align {p.ptr_alignment}")
 
@@ -217,6 +262,8 @@ def _emit_statement(s: Statement) -> str:
             return _emit_instruction(s)
         case Label():
             return _emit_label(s)
+        case BranchTargets():
+            return _emit_branch_targets(s)
         case RegDecl():
             return _emit_reg_decl(s)
         case VarDecl():
@@ -251,6 +298,9 @@ def _emit_statement(s: Statement) -> str:
 
 
 def _emit_instruction(inst: Instruction) -> str:
+    if inst.opcode in _SPACE_SEPARATED_OPCODES:
+        return _emit_space_separated(inst, module_level=False)
+
     indent = "\t"
     if inst.formatting:
         indent = inst.formatting.indent
@@ -286,7 +336,12 @@ def _emit_instruction(inst: Instruction) -> str:
     if inst.formatting and inst.formatting.trailing:
         trailing = inst.formatting.trailing
 
-    return line + trailing
+    line = line + trailing
+    if inst.loc is not None:
+        # Folded .loc attribution (§3.4): rendered in front of the
+        # instruction it describes, space-separated, no semicolon.
+        return f"{indent}.loc {' '.join(inst.loc)}\n{line}"
+    return line
 
 
 def _emit_predicate(p: Predicate) -> str:
@@ -299,6 +354,13 @@ def _emit_label(label: Label) -> str:
     if label.formatting:
         indent = label.formatting.indent
     return f"{indent}{label.name}:"
+
+
+def _emit_branch_targets(bt: BranchTargets) -> str:
+    indent = ""
+    if bt.formatting:
+        indent = bt.formatting.indent
+    return f"{indent}{bt.name}: .branchtargets {', '.join(bt.labels)};"
 
 
 def _emit_reg_decl(rd: RegDecl) -> str:

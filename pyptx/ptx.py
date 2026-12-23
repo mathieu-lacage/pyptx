@@ -22,11 +22,12 @@ Usage (inside a @kernel function):
 from __future__ import annotations
 
 from contextlib import contextmanager
-from typing import Any, Callable, Generator
+from typing import Any, Callable, Generator, Sequence
 
 from pyptx._trace import get_ctx
 from pyptx.ir.nodes import (
     AddressOperand,
+    BranchTargets,
     ImmediateOperand,
     Instruction,
     Label,
@@ -35,7 +36,7 @@ from pyptx.ir.nodes import (
     RegisterOperand,
     VectorOperand,
 )
-from pyptx.reg import NegPred, PipeRef, Reg, RegArray
+from pyptx.reg import NegPred, PipeRef, PredExpr, Reg, RegArray
 from pyptx.smem import MbarrierRef, SharedAlloc, SharedSlice
 from pyptx.types import (
     PtxType,
@@ -426,19 +427,17 @@ def loc(file_idx: int, line: int, col: int = 0) -> None:
 
 
 def file_(file_idx: int, filename: str) -> None:
-    """Emit a .file debug directive.
+    """Record a module-level .file debug directive.
 
-    Usage: ptx.file_(1, "kernel.py")  →  .file 1 "kernel.py"
+    The entry lands in the module's .file table, written after the header
+    and before the declarations at assembly time — not in the function
+    body, which ptxas rejects. A hand-written ptx.loc(file_idx, ...) in
+    the body refers to it.
+
+    Usage: ptx.file_(1, "task.py")
     """
     ctx = get_ctx()
-    ctx.emit(Instruction(
-        opcode=".file",
-        modifiers=(),
-        operands=(
-            ImmediateOperand(str(file_idx)),
-            LabelOperand(f'"{filename}"'),
-        ),
-    ))
+    ctx.file_table[filename] = file_idx
 
 
 def pragma(value: str) -> None:
@@ -652,6 +651,9 @@ warp = _Warp()
 def if_(pred_reg: Reg | NegPred) -> Generator[None, None, None]:
     """Conditional block. Emits one branch instruction.
 
+    A comparison argument (``if_(i < n)``) emits its setp immediately
+    before the branch — the check happens once, where you wrote it.
+
     Usage:
         with ptx.if_(is_producer):
             ...   # body executes only if pred is true
@@ -772,12 +774,128 @@ def scope() -> Generator[None, None, None]:
         ctx.emit(RawLine(text="}"))
 
 
+class Loop:
+    """The handle of a ``ptx.loop``: ``break_()`` leaves it from the middle.
+
+    A break emits ``bra <label>_end`` at its site, and the ``<label>_end:``
+    label is emitted after the loop's back edge, and only when a break ran —
+    so a loop that never breaks keeps the PTX it always emitted.
+    """
+
+    def __init__(self, label_name: str) -> None:
+        self.label_name = label_name
+        self.broken = False
+        self.closed = False
+
+    def break_(self, pred: "Reg | NegPred | None" = None) -> None:
+        """Emit ``bra <label>_end``, taken when pred holds (or always).
+
+        A comparison passed here (``break_(pred=i < n)``) emits its setp at
+        the break site — break checks once, exactly where you wrote it.
+
+        Raise RuntimeError when the loop's ``with`` block has exited: the
+        branch would target an end label that no longer exists.
+        """
+        if self.closed:
+            raise RuntimeError(
+                "loop block has already exited; break_() must be used "
+                "inside the `with ptx.loop(...)` block"
+            )
+        _emit("bra", (), (LabelOperand(f"{self.label_name}_end"),), pred=pred)
+        self.broken = True
+
+
+def _recheck_pred(pred: "Reg | NegPred") -> "Reg | NegPred":
+    """Re-evaluate a loop condition at a check point.
+
+    A comparison (PredExpr) re-emits its setp into a fresh register and
+    returns it, so the check sees the body's updates; a bare Reg is a
+    value, returned unchanged and tested as-is. A NegPred is re-evaluated
+    through its inner register and re-negated.
+    """
+    if isinstance(pred, NegPred):
+        return ~_recheck_pred(pred.reg)
+    if isinstance(pred, PredExpr):
+        return pred.recheck()
+    return pred
+
+
+def _last_def_position(ctx: Any, cond: PredExpr) -> int | None:
+    """Statement index of the most recent write to the comparison's register.
+
+    An instruction's first register operand is its destination — the
+    convention every typed helper follows. ``ptx.raw()`` lines are not
+    instructions, so writes made through the escape hatch are invisible
+    to this scan.
+    """
+    last_def = None
+    for idx, stmt in enumerate(ctx.statements):
+        if (isinstance(stmt, Instruction) and stmt.operands
+                and getattr(stmt.operands[0], "name", None) == cond.name):
+            last_def = idx
+    return last_def
+
+
+def _stale_entry_reason(ctx: Any, cond: PredExpr, last_def: int | None) -> str | None:
+    """Why while_do's entry guard would test stale values, or None when fresh.
+
+    The guard tests the register the comparison's setp wrote, and a setp does
+    not re-run. If anything after that setp rewrites a register the comparison
+    reads, the guard would compare values frozen at the comparison's position.
+    """
+    if last_def is None:
+        return "its comparison was evaluated in another kernel trace"
+    for stmt in ctx.statements[last_def + 1:]:
+        if isinstance(stmt, Instruction) and stmt.operands:
+            written = getattr(stmt.operands[0], "name", None)
+            if written is not None and written in cond.input_registers():
+                return f"{written} is rewritten after the comparison was evaluated"
+    return None
+
+
+def _check_guard_obligations(ctx: Any, body_start: int, loop_label: str) -> None:
+    """Reject a loop body that rewrites the inputs of a comparison guarding a nested loop.
+
+    A ``while_do`` entry guard nested inside this body re-executes on every
+    pass. When the nested comparison's setp also lives inside this body, it
+    re-executes every pass too and the guard stays fresh — such obligations
+    are skipped. When the setp lives before this body, a write here — at any
+    position — would leave the guard comparing values frozen before the first
+    pass. Obligations whose guard lies outside this body are skipped, so a
+    later, non-enclosing loop can never trip this check. ``ptx.raw()``
+    lines are not instructions and are not scanned.
+    """
+    end = len(ctx.statements)
+    for setp_pos, guard_pos, inputs, label in ctx._guard_obligations:
+        if guard_pos < body_start or setp_pos >= body_start:
+            continue
+        for stmt in ctx.statements[body_start:end]:
+            if isinstance(stmt, Instruction) and stmt.operands:
+                written = getattr(stmt.operands[0], "name", None)
+                if written is not None and written in inputs:
+                    raise RuntimeError(
+                        f"while_do({label!r}): its entry guard is re-executed inside loop "
+                        f"{loop_label!r}, whose body rewrites {written} — the guard would "
+                        f"read stale values on later passes. State the comparison in the "
+                        f"nested while_do(...) call."
+                    )
+
+
 @contextmanager
-def loop(label_name: str, *, pred: "Reg | NegPred | None" = None) -> Generator[None, None, None]:
+def loop(label_name: str | None = None, *, pred: "Reg | NegPred | None" = None) -> Generator[Loop, None, None]:
     """Emit a PTX loop: ``label: ... @pred bra label;``
 
+    With ``pred``, this is do_while() — the body runs before the predicate's
+    first check. Prefer do_while() by name; this form stays for the callers
+    that already use it. As in do_while(), a comparison pred (``i < n``) is
+    re-evaluated at the back edge; a bare register is tested as-is. Without
+    ``pred``, the loop is unconditional: the
+    body loops until a break_().
+
     The label is emitted on entry, and a conditional backward branch
-    is emitted on exit. The body goes inside the ``with`` block.
+    is emitted on exit. The body goes inside the ``with`` block. A label
+    that names itself keeps that name; one that omits it takes a fresh
+    ``$_do_N``.
 
     Usage::
 
@@ -790,14 +908,137 @@ def loop(label_name: str, *, pred: "Reg | NegPred | None" = None) -> Generator[N
         with ptx.loop("tile_loop"):
             # ... body ...
             # emits: bra.uni tile_loop;
+
+    The context manager yields a ``Loop`` handle, whose ``break_()`` leaves
+    the loop from its middle::
+
+        with ptx.loop("tile_loop") as tiles:
+            take()
+            tiles.break_(pred=done)
+            run(taken)
+
+    A break emits ``bra tile_loop_end`` at its site, and the
+    ``tile_loop_end:`` label lands after the loop's back edge — the breaks
+    and the fall-through meet there.
     """
+    with do_while(label_name, pred=pred) as handle:
+        yield handle
+
+
+@contextmanager
+def do_while(label_name: str | None = None, *, pred: "Reg | NegPred | None" = None) -> Generator[Loop, None, None]:
+    """
+    Emit a do-while: ``label: [body] @pred bra label;`` — the body runs before the predicate's first check.
+    The label is emitted on entry and a conditional backward branch on exit; a caller
+    that omits ``pred`` takes an unconditional backward branch, and loops until a ``break_()``.
+
+    The condition is re-evaluated at the back edge: a comparison (``pred=(i < n)``) re-emits its setp right
+    before the branch, so every pass sees the body's updates — the setp emitted where the comparison appears
+    lands before the label and is never read (do-while's first check is after the body). A bare predicate
+    register is tested as-is: pass one (from ``reg.scalar(pred)`` or ``ptx.setp``) only when the body keeps it
+    up to date.
+
+    The context manager yields a ``Loop`` handle, whose ``break_()`` leaves the loop from its middle — the exit
+    label lands after the loop's back edge, and only when a break ran.
+    """
+    if pred is not None and not isinstance(pred, (Reg, NegPred)):
+        raise TypeError(
+            "do_while pred must be a Reg, a NegPred (~p), or a comparison "
+            f"such as (i < n); got {type(pred).__name__}"
+        )
     ctx = get_ctx()
+    if label_name is None:
+        label_name = ctx.fresh_label("do")
+    handle = Loop(label_name)
     ctx.emit(Label(name=label_name))
-    yield
+    body_start = len(ctx.statements)
+    try:
+        yield handle
+    finally:
+        handle.closed = True
+    _check_guard_obligations(ctx, body_start, label_name)
     if pred is not None:
-        _emit("bra", (), (LabelOperand(label_name),), pred=pred)
+        _emit("bra", (), (LabelOperand(label_name),), pred=_recheck_pred(pred))
     else:
         _emit("bra", (".uni",), (LabelOperand(label_name),))
+    if handle.broken:
+        ctx.emit(Label(name=f"{label_name}_end"))
+
+
+@contextmanager
+def while_do(label_name: str | None = None, *, pred: "Reg | NegPred") -> Generator[Loop, None, None]:
+    """
+    Emit a true while: ``[guard] label: [body] [back-edge] label_end:`` — the condition is checked before each
+    pass, and a false one skips the body entirely.
+
+    ``pred`` takes three shapes:
+
+    * a comparison — ``pred=(i < n)`` — re-evaluated at every check the loop makes: the entry guard tests the
+      setp emitted where the comparison appears, and the back edge re-emits it right before branching, so each
+      pass sees the body's updates. A while loop thus emits one setp per check. The comparison must be
+      evaluated with its inputs still current: one whose inputs are rewritten between its evaluation and the
+      loop is rejected at trace time — state it in the call instead.
+    * a bare predicate register — tested as-is at every check. A register is a value, not a check: pass one
+      (from ``reg.scalar(pred)`` or ``ptx.setp``) only when the body keeps it up to date.
+    * a NegPred — ``pred=~p`` loops while ``p`` is false; the guard and the back edge swap their negations.
+
+    The context manager yields a ``Loop`` handle, whose ``break_()`` leaves the loop from its middle. Unlike
+    do_while(), the ``<label>_end`` label is emitted unconditionally — the entry guard branches to it whether
+    or not a break ran.
+    """
+    if not isinstance(pred, (Reg, NegPred)):
+        raise TypeError(
+            "while_do pred must be a Reg, a NegPred (~p), or a comparison "
+            f"such as (i < n); got {type(pred).__name__}"
+        )
+    ctx = get_ctx()
+    if label_name is None:
+        label_name = ctx.fresh_label("while")
+    cond = pred.reg if isinstance(pred, NegPred) else pred
+    if isinstance(cond, PredExpr):
+        # The entry guard tests the comparison's own evaluation, and the setp
+        # does not re-run. If an input register is rewritten between the
+        # comparison and the guard, the guard would compare values frozen at
+        # the comparison's position — refuse; stating the comparison in the
+        # call evaluates it immediately above the guard.
+        last_def = _last_def_position(ctx, cond)
+        reason = _stale_entry_reason(ctx, cond, last_def)
+        if reason is not None:
+            raise RuntimeError(
+                f"while_do({label_name!r}): the entry guard would read stale "
+                f"values — {reason}. State the comparison in the "
+                f"while_do(...) call."
+            )
+        # The guard also re-executes on every pass of any enclosing loop;
+        # remember where the comparison's setp lives and what it reads so
+        # each enclosing body is verified at its own exit
+        # (_check_guard_obligations). A setp inside an enclosing body
+        # re-executes every pass and keeps the guard fresh; one before the
+        # body does not.
+        ctx._guard_obligations.append(
+            (last_def, len(ctx.statements), cond.input_registers(), label_name)
+        )
+    handle = Loop(label_name)
+    # Entry guard: taken when the loop condition is false. A NegPred
+    # condition double-negates to the plain register. The setp behind a
+    # comparison was emitted where the comparison appears — immediately
+    # above this guard — so it is the entry check and needs no re-emission.
+    guard: "Reg | NegPred" = cond if isinstance(pred, NegPred) else ~cond
+    _emit("bra", (), (LabelOperand(f"{label_name}_end"),), pred=guard)
+    ctx.emit(Label(name=label_name))
+    body_start = len(ctx.statements)
+    try:
+        yield handle
+    finally:
+        handle.closed = True
+    _check_guard_obligations(ctx, body_start, label_name)
+    # The back edge is the one check point the caller did not write at, so
+    # a comparison condition is re-emitted here (a bare Reg is tested as-is).
+    back = _recheck_pred(pred)
+    back = ~back.reg if isinstance(back, NegPred) else back
+    _emit("bra", (), (LabelOperand(label_name),), pred=back)
+    ctx.emit(Label(name=f"{label_name}_end"))
+
 
 
 class PipelineState:
@@ -963,8 +1204,10 @@ def range_(start, stop: int, step: int = 1) -> Generator[Reg, None, None]:
     ))
 
     k = Reg(loop_var, s32)
+    body_start = len(ctx.statements)
     yield k
 
+    _check_guard_obligations(ctx, body_start, loop_lbl)
     # add.s32 %rN, %rN, step
     ctx.emit(Instruction(
         opcode="add", modifiers=(".s32",),
@@ -3351,6 +3594,264 @@ def bra(label: str, *, pred: Reg | NegPred | None = None) -> None:
     _emit("bra", (), (label,), pred=pred)
 
 
+# The index dtypes brx.idx accepts at trace time. The PTX ISA names
+# .u32 for the index; s32/b32 are the same width and are accepted
+# as-is by ptxas.
+_BRX_INDEX_DTYPES = frozenset({"u32", "s32", "b32"})
+
+
+def brx_idx(
+    index: Reg,
+    targets: Sequence[str],
+    *,
+    uniform: bool = True,
+    name: str | None = None,
+) -> str:
+    """Emit a ``.branchtargets`` table and a ``brx.idx`` through it.
+
+    Low-level dispatch: control jumps to ``targets[index]``. The index
+    must be a 32-bit register — cvt a wider value first. The PTX ISA
+    names ``.u32`` for the index; ``u32`` is the portable choice, while
+    ``s32``/``b32`` are accepted at trace time and by ptxas. An index outside the
+    list is undefined behaviour at the PTX level, so guard it with a
+    bounds check when it can be out of range; :func:`switch` is the
+    guarded, structured form built on this.
+
+    ``uniform=True`` (the default) emits ``brx.idx.uni``, promising that
+    every active thread in the warp takes the same target — true
+    whenever the index is warp-uniform, e.g. read from CTA-uniform
+    state.
+
+    ``name`` pins the table symbol; by default a fresh name is
+    allocated. Returns the table symbol name.
+
+    Usage::
+
+        ptx.brx_idx(op, ["$_op0", "$_op1", "$_unknown"])
+    """
+    if not isinstance(index, Reg):
+        raise TypeError(
+            f"brx_idx index must be a Reg, got {type(index).__name__}"
+        )
+    if index.dtype.name not in _BRX_INDEX_DTYPES:
+        raise TypeError(
+            "brx_idx index must be a 32-bit register (u32/s32/b32), got "
+            f"{index.dtype.name!r} — cvt a wider value first (the PTX ISA "
+            "names .u32 for the index; u32 is the portable choice)"
+        )
+    targets = tuple(targets)
+    if not targets:
+        raise ValueError("brx_idx targets must be a non-empty list of labels")
+    for t in targets:
+        if not isinstance(t, str) or not t:
+            raise ValueError(
+                f"brx_idx targets must be label name strings, got {t!r}"
+            )
+    ctx = get_ctx()
+    table_name = name if name is not None else ctx.fresh_label("ts")
+    ctx.emit(BranchTargets(name=table_name, labels=targets))
+    modifiers = (".idx",) + ((".uni",) if uniform else ())
+    _emit("brx", modifiers, (index, table_name))
+    return table_name
+
+
+class _SwitchScope:
+    """The object ``with ptx.switch(...) as sw`` binds.
+
+    Exposes ``sw.case(i)`` and ``sw.default()`` context managers; the
+    scope itself is opened and closed by :func:`switch` (a
+    ``@contextmanager``, like :func:`if_` and :func:`loop`).
+    """
+
+    __slots__ = (
+        "_ctx",
+        "_n",
+        "_case_labels",
+        "_default_label",
+        "_end_label",
+        "_written",
+        "_has_default",
+        "closed",
+    )
+
+    def __init__(
+        self,
+        ctx: Any,
+        n: int,
+        case_labels: list[str],
+        default_label: str,
+        end_label: str,
+    ) -> None:
+        self._ctx = ctx
+        self._n = n
+        self._case_labels = case_labels
+        self._default_label = default_label
+        self._end_label = end_label
+        self._written: set[int] = set()
+        self._has_default = False
+        self.closed = False
+
+    def _check_open(self) -> None:
+        if self.closed:
+            raise RuntimeError(
+                "switch block has already exited; case()/default() must be "
+                "used inside the `with ptx.switch(...)` block"
+            )
+
+    @contextmanager
+    def case(self, i: int) -> Generator[None, None, None]:
+        """One case block: emits the case's label, the body, bra.uni $end.
+
+        Cases may be written in any order; each index at most once.
+        """
+        self._check_open()
+        if not isinstance(i, int) or isinstance(i, bool):
+            raise TypeError(f"case index must be an int, got {type(i).__name__}")
+        if not 0 <= i < self._n:
+            raise ValueError(
+                f"case index {i} outside [0, {self._n})"
+            )
+        if i in self._written:
+            raise ValueError(f"case {i} already written")
+        self._written.add(i)
+        self._ctx.emit(Label(name=self._case_labels[i]))
+        yield
+        _emit("bra", (".uni",), (self._end_label,))
+
+    @contextmanager
+    def default(self) -> Generator[None, None, None]:
+        """The default block, taken for any index outside the cases.
+
+        Optional. Without it, an unknown index does nothing (falls to
+        the end of the switch).
+        """
+        self._check_open()
+        if self._has_default:
+            raise RuntimeError("switch already has a default block")
+        self._has_default = True
+        self._ctx.emit(Label(name=self._default_label))
+        yield
+        _emit("bra", (".uni",), (self._end_label,))
+
+    def _close(self) -> None:
+        """Emit the exit code: unwritten-case labels, default, end."""
+        self.closed = True
+        # Unwritten cases fall to the default: stack their labels (the
+        # table references every case label, written or not).
+        unwritten = [i for i in range(self._n) if i not in self._written]
+        for i in unwritten:
+            self._ctx.emit(Label(name=self._case_labels[i]))
+        if not self._has_default:
+            self._ctx.emit(Label(name=self._default_label))
+            _emit("bra", (".uni",), (self._end_label,))
+        elif unwritten:
+            _emit("bra", (".uni",), (self._default_label,))
+        self._ctx.emit(Label(name=self._end_label))
+
+
+@contextmanager
+def switch(
+    index: Reg,
+    n: int,
+    *,
+    uniform: bool = True,
+    mode: str = "table",
+) -> Generator[_SwitchScope, None, None]:
+    """Structured dispatch on a run-time index through ``brx.idx``.
+
+    Usage (same shape as :func:`if_` and :func:`loop`)::
+
+        with ptx.switch(op, n=3) as sw:
+            with sw.case(0):
+                ...
+            with sw.case(1):
+                ...
+            with sw.default():
+                ptx.trap()
+
+    Emits a bounds check (``setp.ge.u32`` to the default), a
+    ``.branchtargets`` table and one ``brx.idx`` (``mode="table"``,
+    default), or a ``setp.eq.u32`` compare chain with identical
+    semantics (``mode="chain"`` — the fallback if a pass or toolchain
+    mishandles ``brx``). ``uniform`` has no effect in chain mode (no
+    ``brx`` is emitted).
+
+    ``uniform=True`` (the default) emits ``brx.idx.uni``, promising that
+    every active thread in the warp takes the same target — valid
+    whenever the index is warp-uniform, e.g. read from CTA-uniform
+    state; pass ``uniform=False`` for a per-thread index.
+
+    Every case index in ``[0, n)`` may be written at most once, in any
+    order; a case that is never written falls to the default. Without
+    ``sw.default()``, an index outside the written cases (or out of
+    range) does nothing: it jumps to the end of the switch. A common
+    pattern is a default that traps, so an out-of-range index fails
+    loudly.
+
+    Trace-time errors: ``n < 1``, a non-32-bit index register, a case
+    index outside ``[0, n)``, a repeated case, a second default, or
+    ``case``/``default`` used outside their switch block.
+    """
+    if not isinstance(index, Reg):
+        raise TypeError(
+            f"switch index must be a Reg, got {type(index).__name__}"
+        )
+    if index.dtype.name not in _BRX_INDEX_DTYPES:
+        raise TypeError(
+            "switch index must be a 32-bit register (u32/s32/b32), got "
+            f"{index.dtype.name!r} — cvt a wider value first (the PTX ISA "
+            "names .u32 for the brx index)"
+        )
+    if not isinstance(n, int) or isinstance(n, bool):
+        raise TypeError(f"switch n must be an int, got {type(n).__name__}")
+    if n < 1:
+        raise ValueError(f"switch needs at least one case, got n={n}")
+    if mode not in ("table", "chain"):
+        raise ValueError(
+            f"switch mode must be 'table' or 'chain', got {mode!r}"
+        )
+
+    ctx = get_ctx()
+    case_labels = [ctx.fresh_label("case") for _ in range(n)]
+    default_label = ctx.fresh_label("default")
+    end_label = ctx.fresh_label("end")
+
+    from pyptx.reg import scalar as _reg_scalar
+    from pyptx.types import pred as pred_type
+    from pyptx.types import u32 as _u32
+    p = _reg_scalar(pred_type)
+
+    if mode == "table":
+        # Bounds check: index >= n -> default. Without it an
+        # out-of-range index would be undefined behaviour (PTX ISA
+        # brx: "an index outside the list results in undefined
+        # behavior").
+        setp("ge", _u32, p, index, n)
+        bra(default_label, pred=p)
+        brx_idx(index, case_labels, uniform=uniform)
+    else:
+        # Compare chain: one setp + predicated bra per case, then an
+        # unconditional branch to the default for no match. Same
+        # semantics as the table.
+        for i, lbl in enumerate(case_labels):
+            setp("eq", _u32, p, index, i)
+            bra(lbl, pred=p)
+        bra(default_label)
+
+    sw = _SwitchScope(ctx, n, case_labels, default_label, end_label)
+    yield sw
+
+    # Reached only when the with-block completed cleanly: an exception
+    # raised in the body is thrown back into the generator at the yield
+    # and propagates without emitting the exit code.
+    sw._close()
+
+
+def trap() -> None:
+    """Emit trap; — invalid-operation halt, for loud failure paths."""
+    _emit("trap", (), ())
+
+
 def label(name: str) -> None:
     """Emit a label: label_name:"""
     ctx = get_ctx()
@@ -5216,6 +5717,63 @@ def _codegen_bra(inst: Instruction, cg: Any) -> str | None:
     return f"ptx.bra({target}{_pred_suffix(inst, cg)})"
 
 
+# ----- brx.idx (dispatch) -----
+
+def _codegen_brx(inst: Instruction, cg: Any) -> str | None:
+    """brx.idx[.uni] index, tlist; → ptx.brx_idx(index, [...], ...).
+
+    The target list lives in a separate .branchtargets statement; the
+    codegen walker stashes each one it has seen in ``cg._branch_tables``
+    (keyed by table name). Without the stashed labels the table cannot
+    be reconstructed, so the generic ptx.inst.* path handles it instead.
+
+    The typed form is taken exactly when this brx consumes the pending
+    (not yet emitted) table. A table is declared exactly once: once it
+    is in the traced output — consumed by an earlier brx_idx, or
+    flushed verbatim — a further brx through the same name takes the
+    generic path, which re-traces against the existing declaration.
+    """
+    if inst.opcode != "brx" or ".idx" not in inst.modifiers:
+        return None
+    if len(inst.operands) != 2:
+        return None
+    if type(inst.operands[0]).__name__ != "RegisterOperand":
+        # An immediate index (legal PTX) is not expressible as
+        # ptx.brx_idx, which requires a Reg — the generic
+        # ptx.inst.brx... path handles it instead.
+        return None
+    table_op = inst.operands[1]
+    if type(table_op).__name__ != "LabelOperand":
+        return None
+    if table_op.name in getattr(cg, "_table_emitted", set()):
+        return None
+    labels = getattr(cg, "_branch_tables", {}).get(table_op.name)
+    if labels is None:
+        return None
+    idx_ref = cg.operand(inst.operands[0])
+    lst = ", ".join(f'"{lbl}"' for lbl in labels)
+    emitted = getattr(cg, "_table_emitted", None)
+    if emitted is not None:
+        emitted.add(table_op.name)
+    return (
+        f"ptx.brx_idx({idx_ref}, [{lst}], "
+        f"uniform={'.uni' in inst.modifiers}, name={table_op.name!r})"
+    )
+
+
+def _codegen_trap(inst: Instruction, cg: Any) -> str | None:
+    # A predicated trap has no typed form — ptx.trap() takes no pred —
+    # so it falls back to the generic ptx.inst.trap(..., pred=...) path.
+    if (
+        inst.opcode != "trap"
+        or inst.predicate is not None
+        or inst.modifiers
+        or inst.operands
+    ):
+        return None
+    return "ptx.trap()"
+
+
 # ===================================================================
 # Codegen registry
 # ===================================================================
@@ -5280,6 +5838,8 @@ TYPED_WRAPPER_CODEGEN: dict[str, "list[_Callable]"] = {
     "not": [_codegen_not],
     "ret": [_codegen_ret],
     "bra": [_codegen_bra],
+    "brx": [_codegen_brx],
+    "trap": [_codegen_trap],
 }
 
 
